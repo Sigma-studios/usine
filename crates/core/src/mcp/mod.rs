@@ -11,6 +11,11 @@
 //! delete only before a card starts). Nothing here can start an agent run, so
 //! reaching the socket does not buy arbitrary code execution.
 //!
+//! One method on the socket is not part of that surface: `usine/show`, which a
+//! second `usine` launch sends to hand off to this one (raise the window, open
+//! a card) instead of starting with a locked-out database. It is plain
+//! JSON-RPC, not a tool, and stays out of `tools/list` — see [`show`].
+//!
 //! Transport is newline-delimited JSON-RPC (MCP's stdio framing) over a Unix
 //! socket at `<data_dir>/mcp.sock`, mode 0600. Clients get there through
 //! `usine-cli mcp`, a stdio relay. Living under [`crate::infra::paths::data_dir`]
@@ -21,7 +26,10 @@
 //! `--no-default-features` compiles it, and tokio's net stack, out.
 
 mod jsonrpc;
+mod show;
 mod tools;
+
+pub use show::{hand_off, HandOff};
 
 use std::path::{Path, PathBuf};
 
@@ -45,7 +53,8 @@ const ACCEPT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(5
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long the liveness probe waits for an answer before calling the socket
-/// dead (see [`is_live`]). Only ever paid when a socket file already exists.
+/// dead (see [`is_live`]), and a second launch's hand-off before giving up on
+/// it (see [`hand_off`]). Only ever paid when a socket file already exists.
 const LIVENESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `<data_dir>/mcp.sock`, or `mcp-demo.sock` in demo mode — mirroring
@@ -299,6 +308,8 @@ pub async fn handle_line(line: &str, ctx: &Ctx) -> Option<String> {
         "initialize" => jsonrpc::ok(id, initialize(&req.params)),
         "ping" => jsonrpc::ok(id, json!({})),
         "tools/list" => jsonrpc::ok(id, json!({ "tools": tools::list() })),
+        // App-to-app, not agent-facing: deliberately not a tool (see `show`).
+        "usine/show" => show::handle(ctx, id, &req.params),
         "tools/call" => match req.params.get("name").and_then(Value::as_str) {
             Some(name) => {
                 let args = req

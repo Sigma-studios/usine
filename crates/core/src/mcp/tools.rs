@@ -553,7 +553,7 @@ fn resolve_project(store: &Store, needle: &str) -> std::result::Result<Project, 
     resolve(needle, "project", items, |p| p.id, |p| p.name.as_str())
 }
 
-fn resolve_card(store: &Store, needle: &str) -> std::result::Result<Card, String> {
+pub(super) fn resolve_card(store: &Store, needle: &str) -> std::result::Result<Card, String> {
     let items = store.list_cards().map_err(|e| e.to_string())?;
     resolve(needle, "card", items, |c| c.id, |c| c.title.as_str())
 }
@@ -570,7 +570,7 @@ fn req_str(args: &Value, key: &str) -> std::result::Result<String, String> {
     }
 }
 
-fn opt_str(args: &Value, key: &str) -> std::result::Result<Option<String>, String> {
+pub(super) fn opt_str(args: &Value, key: &str) -> std::result::Result<Option<String>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),

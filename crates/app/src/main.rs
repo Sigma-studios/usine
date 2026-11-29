@@ -70,6 +70,11 @@ fn main() {
     update::record_exe_path();
     // A relaunch after an update: the old instance still holds the database.
     update::wait_for_previous_instance();
+    // Already running: hand off to that instance and exit, rather than open a
+    // second window locked out of the database. Before the terminal detach, so
+    // a shell sees the hand-off's exit status and nothing is spawned for it.
+    #[cfg(all(feature = "mcp", unix))]
+    hand_off_to_running_instance();
     // Installed `usine`, launched from a shell: re-exec once into a detached
     // background session so the prompt returns immediately and the window
     // outlives the terminal. No-op in dev/hot-reload builds and on the re-exec'd
@@ -210,9 +215,7 @@ fn request_quit(state: AppState, window: &dioxus::desktop::DesktopContext) {
     let what = if n == 1 { "item is" } else { "items are" };
     // The dialog lives inside the window: bring it back, or a Cmd+Q on a
     // minimized/hidden window would look like it did nothing.
-    window.set_minimized(false);
-    window.set_visible(true);
-    window.set_focus();
+    raise_window(window);
     ui::request_quit_confirm(ui::ConfirmRequest {
         title: "Quit Usine?".into(),
         message: format!(
@@ -223,6 +226,60 @@ fn request_quit(state: AppState, window: &dioxus::desktop::DesktopContext) {
         danger: true,
         action: ui::ConfirmAction::Quit,
     });
+}
+
+/// Bring the window back from wherever it is — minimized, hidden, behind
+/// other windows — and give it focus.
+pub(crate) fn raise_window(window: &dioxus::desktop::DesktopContext) {
+    window.set_minimized(false);
+    window.set_visible(true);
+    window.set_focus();
+    // On Linux the calls above don't bring back a minimized window. Under X11,
+    // GDK still counts an iconified window as mapped, so its un-minimize sends
+    // no map request and leaves the rest to the window manager (COSMIC ignores
+    // it), and tao drops `set_focus` while it believes the window is minimized.
+    // GTK's own `present` asks the window manager to activate the window
+    // (`_NET_ACTIVE_WINDOW`), which un-minimizes and focuses it in one go.
+    #[cfg(target_os = "linux")]
+    {
+        use dioxus::desktop::tao::platform::unix::WindowExtUnix;
+        use gtk::prelude::GtkWindowExt;
+        window.window.gtk_window().present();
+    }
+}
+
+/// The card named by `--card <ref>` (or `--card=<ref>`): an id, an id prefix,
+/// or an exact title, resolved by the running instance.
+#[cfg(all(feature = "mcp", unix))]
+fn card_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--card" {
+            return args.next();
+        }
+        if let Some(card) = arg.strip_prefix("--card=") {
+            return Some(card.to_string());
+        }
+    }
+    None
+}
+
+/// If an instance already serves this data dir's socket, ask it to come to the
+/// front (with `--card`'s card open) and exit: 0 once it has taken the request,
+/// 1 when it refused it (an unknown card, say), with its reason on stderr.
+/// When nothing answers, return and let the app start as usual — `--card` then
+/// has no running board to point into and is ignored.
+#[cfg(all(feature = "mcp", unix))]
+fn hand_off_to_running_instance() {
+    use usine_core::mcp::{hand_off, socket_path, HandOff};
+    match hand_off(&socket_path(state::demo_mode()), card_arg().as_deref()) {
+        HandOff::NoInstance => {}
+        HandOff::Shown => std::process::exit(0),
+        HandOff::Refused(message) => {
+            eprintln!("usine: the running instance refused: {message}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Reap previews/validation, then really close the window — which exits the

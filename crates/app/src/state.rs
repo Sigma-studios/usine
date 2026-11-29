@@ -776,7 +776,37 @@ impl AppState {
                     sel.set(None);
                 }
             }
+            ExecutorEventKind::ShowRequested => {
+                tracing::debug!("raising the window (card {})", evt.card_id);
+                crate::raise_window(&dioxus::desktop::window());
+                if !evt.card_id.is_nil() {
+                    self.show_card(evt.card_id);
+                }
+            }
         }
+    }
+
+    /// Open a card from outside the board (a hand-off from a second launch):
+    /// what a click on it does, after first switching to a view that shows it
+    /// when the current one doesn't — the sessions list, another project's
+    /// board, or the review board. An id the board doesn't hold is ignored.
+    fn show_card(&self, id: Uuid) {
+        let Some(project_id) = self
+            .cards
+            .peek()
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.project_id)
+        else {
+            return;
+        };
+        let view = *self.selected_view.peek();
+        if view == SelectedView::Global || view == SelectedView::Project(project_id) {
+            self.show_normal_board();
+        } else {
+            self.select_view(SelectedView::Project(project_id));
+        }
+        self.select_card(Some(id));
     }
 
     /// Reduce a `SessionUpdated`: store it, post the OS notification a turn

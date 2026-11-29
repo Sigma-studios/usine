@@ -713,6 +713,14 @@ pub enum ExecutorCommand {
     SetCreditBalance {
         usd: Option<f64>,
     },
+    /// Bring the window to the front and, given a card, open it. Sent by the
+    /// MCP server's `usine/show` (a second `usine` launch handing off to this
+    /// one), not by the UI. The window and the selection are the UI's, so the
+    /// executor only echoes it back as [`ExecutorEventKind::ShowRequested`] —
+    /// which is what gets it onto the one channel the UI listens to.
+    Show {
+        card_id: Option<Uuid>,
+    },
 
     // --- one-off sessions (ad-hoc agent chats in any folder) --------------
     /// Create a session and, when `start`, run its first turn. `id` is minted
@@ -900,7 +908,10 @@ impl ExecutorCommand {
             | ExecutorCommand::RefreshUsage
             | ExecutorCommand::SetAnthropicKey { .. }
             | ExecutorCommand::ClearAnthropicKey
-            | ExecutorCommand::SetCreditBalance { .. } => Uuid::nil(),
+            | ExecutorCommand::SetCreditBalance { .. }
+            // Never fails and never claims the card, so there is nothing for
+            // its id to key.
+            | ExecutorCommand::Show { .. } => Uuid::nil(),
         }
     }
 
@@ -1159,6 +1170,9 @@ pub enum ExecutorEventKind {
     SessionUpdated(Box<Session>),
     /// A session was deleted.
     SessionDeleted { session_id: Uuid },
+    /// Raise the window, and open the card when `card_id` on the event isn't
+    /// nil — the echo of [`ExecutorCommand::Show`].
+    ShowRequested,
 }
 
 impl ExecutorEvent {
@@ -1327,6 +1341,12 @@ impl ExecutorEvent {
         ExecutorEvent {
             card_id: session_id,
             kind: ExecutorEventKind::SessionDeleted { session_id },
+        }
+    }
+    pub fn show_requested(card_id: Option<Uuid>) -> Self {
+        ExecutorEvent {
+            card_id: card_id.unwrap_or_else(Uuid::nil),
+            kind: ExecutorEventKind::ShowRequested,
         }
     }
     pub fn toast(card_id: Uuid, severity: Severity, message: impl Into<String>) -> Self {

@@ -35,6 +35,11 @@ uuid.workspace = true
 # `setsid(2)` for the detached-launch re-exec (see `detach_from_terminal`).
 libc = "0.2.186"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The GTK window under tao, to raise it past tao's focus guard (see
+# `raise_window`). Already in the tree through tao; pinned to tao's version.
+gtk = "0.18.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSResponder", "NSImage"] }

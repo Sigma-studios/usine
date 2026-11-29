@@ -16,7 +16,7 @@ use std::time::Duration;
 use futures::channel::mpsc;
 use futures::StreamExt;
 use serde_json::{json, Value};
-use usine_core::mcp::{handle_line, serve, socket_path, Ctx};
+use usine_core::mcp::{hand_off, handle_line, serve, socket_path, Ctx, HandOff};
 use usine_core::{
     Card, CardOrigin, CardState, DesignSub, ExecutorCommand, Project, ProjectConfig, RunSub, Store,
 };
@@ -54,6 +54,8 @@ fn ctx(store: Store) -> Ctx {
                 ExecutorCommand::DeleteCard { card_id, .. } => {
                     sink.delete_card(card_id).unwrap();
                 }
+                // Nothing to persist: the executor only echoes it to the UI.
+                ExecutorCommand::Show { .. } => {}
                 other => panic!("MCP sent an unexpected command: {other:?}"),
             }
         }
@@ -640,6 +642,89 @@ async fn an_oversized_message_is_rejected_and_hangs_up() {
         lines.next_line().await.unwrap().is_none(),
         "connection should be closed after an oversized message"
     );
+    server.abort();
+}
+
+/// `usine/show` resolves its card like the tools do and forwards the request
+/// as `ExecutorCommand::Show` — but it is app-to-app plumbing, not a tool.
+#[tokio::test]
+async fn show_forwards_to_the_executor_and_is_not_a_tool() {
+    let store = Store::open_in_memory().unwrap();
+    let (_, card) = seed(&store);
+    let (tx, mut rx) = mpsc::unbounded::<ExecutorCommand>();
+    let ctx = Ctx { store, cmd_tx: tx };
+
+    let prefix = card.id.to_string()[..8].to_string();
+    let resp = rpc(&ctx, "usine/show", json!({ "card": prefix })).await;
+    assert_eq!(resp["result"]["shown"], true, "{resp}");
+    assert_eq!(resp["result"]["card"]["id"], card.id.to_string());
+    assert_eq!(resp["result"]["card"]["title"], "Fix the widget");
+    match rx.try_recv() {
+        Ok(ExecutorCommand::Show { card_id }) => assert_eq!(card_id, Some(card.id)),
+        other => panic!("expected a Show command, got {other:?}"),
+    }
+
+    // No card: just the window.
+    let resp = rpc(&ctx, "usine/show", json!({})).await;
+    assert_eq!(resp["result"]["card"], Value::Null, "{resp}");
+    match rx.try_recv() {
+        Ok(ExecutorCommand::Show { card_id: None }) => {}
+        other => panic!("expected a card-less Show, got {other:?}"),
+    }
+
+    // A reference that doesn't resolve is refused, and nothing is raised.
+    let resp = rpc(&ctx, "usine/show", json!({ "card": "nope" })).await;
+    assert_eq!(resp["error"]["code"], -32602, "{resp}");
+    assert!(resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no card matching"));
+    assert!(rx.try_recv().is_err(), "a refused show must send nothing");
+
+    let resp = rpc(&ctx, "tools/list", json!({})).await;
+    assert!(!resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"].as_str().unwrap().contains("show")));
+}
+
+/// The client half a second launch runs: shown by a live server, refused for an
+/// unknown card, and "no instance" — start normally — for a missing or stale
+/// socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn hand_off_reaches_a_live_instance_and_only_a_live_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp.sock");
+    let blocking = |card: Option<&'static str>, path: PathBuf| {
+        tokio::task::spawn_blocking(move || hand_off(&path, card))
+    };
+
+    assert_eq!(
+        blocking(None, path.clone()).await.unwrap(),
+        HandOff::NoInstance
+    );
+    // A socket file nobody listens on (the crash leftover).
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    assert_eq!(
+        blocking(None, path.clone()).await.unwrap(),
+        HandOff::NoInstance
+    );
+
+    let store = Store::open_in_memory().unwrap();
+    seed(&store);
+    let server = tokio::spawn(serve(path.clone(), ctx(store)));
+    drop(connect_ready(&path).await);
+    assert_eq!(
+        blocking(Some("Fix the widget"), path.clone())
+            .await
+            .unwrap(),
+        HandOff::Shown
+    );
+    match blocking(Some("nope"), path.clone()).await.unwrap() {
+        HandOff::Refused(message) => assert!(message.contains("nope"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
     server.abort();
 }
 

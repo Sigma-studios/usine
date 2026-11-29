@@ -6164,6 +6164,7 @@ dependencies = [
  "chrono",
  "dioxus",
  "futures",
+ "gtk",
  "image",
  "libc",
  "objc2",

@@ -1,8 +1,8 @@
 //! The sliver of JSON-RPC 2.0 that MCP over stdio actually uses: one request
 //! object per line, one response object per line, notifications answered with
-//! silence. Four methods (`initialize`, `ping`, `tools/list`, `tools/call`) do
-//! not justify an SDK, so this is hand-rolled over `serde_json` — a dependency
-//! the crate already carries.
+//! silence. Five methods (`initialize`, `ping`, `tools/list`, `tools/call`, and
+//! the app's own `usine/show`) do not justify an SDK, so this is hand-rolled
+//! over `serde_json` — a dependency the crate already carries.
 
 use serde_json::{json, Value};
 
@@ -10,6 +10,7 @@ pub const PARSE_ERROR: i64 = -32700;
 pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
+pub const INTERNAL_ERROR: i64 = -32603;
 
 /// The MCP protocol revisions we can speak. `initialize` echoes the client's
 /// version when it is one of these, and otherwise answers with our newest —
