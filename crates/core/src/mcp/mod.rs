@@ -11,10 +11,12 @@
 //! delete only before a card starts). Nothing here can start an agent run, so
 //! reaching the socket does not buy arbitrary code execution.
 //!
-//! One method on the socket is not part of that surface: `usine/show`, which a
-//! second `usine` launch sends to hand off to this one (raise the window, open
-//! a card) instead of starting with a locked-out database. It is plain
-//! JSON-RPC, not a tool, and stays out of `tools/list` — see [`show`].
+//! Two methods on the socket are not part of that surface: `usine/show`, which
+//! a second `usine` launch (or the desktop's bar) sends to hand off to this one
+//! (raise the window, open a card or a session) instead of starting with a
+//! locked-out database, and `usine/sessions`, the sessions waiting on the user,
+//! for the bar. They are plain JSON-RPC, not tools, and stay out of
+//! `tools/list` — see [`show`].
 //!
 //! Transport is newline-delimited JSON-RPC (MCP's stdio framing) over a Unix
 //! socket at `<data_dir>/mcp.sock`, mode 0600. Clients get there through
@@ -29,7 +31,7 @@ mod jsonrpc;
 mod show;
 mod tools;
 
-pub use show::{hand_off, HandOff};
+pub use show::{hand_off, HandOff, Open};
 
 use std::path::{Path, PathBuf};
 
@@ -310,6 +312,7 @@ pub async fn handle_line(line: &str, ctx: &Ctx) -> Option<String> {
         "tools/list" => jsonrpc::ok(id, json!({ "tools": tools::list() })),
         // App-to-app, not agent-facing: deliberately not a tool (see `show`).
         "usine/show" => show::handle(ctx, id, &req.params),
+        "usine/sessions" => show::sessions(ctx, id),
         "tools/call" => match req.params.get("name").and_then(Value::as_str) {
             Some(name) => {
                 let args = req

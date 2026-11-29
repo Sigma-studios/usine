@@ -248,31 +248,41 @@ pub(crate) fn raise_window(window: &dioxus::desktop::DesktopContext) {
     }
 }
 
-/// The card named by `--card <ref>` (or `--card=<ref>`): an id, an id prefix,
-/// or an exact title, resolved by the running instance.
+/// The value of `--<name> <ref>` (or `--<name>=<ref>`) on the command line.
+/// Used for `--card` and `--session`: an id, an id prefix, or an exact title,
+/// resolved by the running instance.
 #[cfg(all(feature = "mcp", unix))]
-fn card_arg() -> Option<String> {
+fn ref_arg(name: &str) -> Option<String> {
+    let flag = format!("--{name}");
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--card" {
+        if arg == flag {
             return args.next();
         }
-        if let Some(card) = arg.strip_prefix("--card=") {
-            return Some(card.to_string());
+        if let Some(value) = arg.strip_prefix(&flag).and_then(|r| r.strip_prefix('=')) {
+            return Some(value.to_string());
         }
     }
     None
 }
 
 /// If an instance already serves this data dir's socket, ask it to come to the
-/// front (with `--card`'s card open) and exit: 0 once it has taken the request,
-/// 1 when it refused it (an unknown card, say), with its reason on stderr.
-/// When nothing answers, return and let the app start as usual — `--card` then
-/// has no running board to point into and is ignored.
+/// front (with `--card`'s card or `--session`'s session open) and exit: 0 once
+/// it has taken the request, 1 when it refused it (an unknown card, say), with
+/// its reason on stderr. When nothing answers, return and let the app start as
+/// usual — `--card`/`--session` then have no running board to point into and
+/// are ignored.
 #[cfg(all(feature = "mcp", unix))]
 fn hand_off_to_running_instance() {
-    use usine_core::mcp::{hand_off, socket_path, HandOff};
-    match hand_off(&socket_path(state::demo_mode()), card_arg().as_deref()) {
+    use usine_core::mcp::{hand_off, socket_path, HandOff, Open};
+    let card = ref_arg("card");
+    let session = ref_arg("session");
+    let open = match (&card, &session) {
+        (Some(card), _) => Some(Open::Card(card)),
+        (None, Some(session)) => Some(Open::Session(session)),
+        (None, None) => None,
+    };
+    match hand_off(&socket_path(state::demo_mode()), open) {
         HandOff::NoInstance => {}
         HandOff::Shown => std::process::exit(0),
         HandOff::Refused(message) => {

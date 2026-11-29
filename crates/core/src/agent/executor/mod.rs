@@ -664,10 +664,13 @@ impl Executor {
                 self.set_credit_balance(usd);
                 Ok(())
             }
-            ExecutorCommand::Show { card_id } => {
+            ExecutorCommand::Show {
+                card_id,
+                session_id,
+            } => {
                 let _ = self
                     .evt_tx
-                    .unbounded_send(ExecutorEvent::show_requested(card_id));
+                    .unbounded_send(ExecutorEvent::show_requested(card_id, session_id));
                 Ok(())
             }
             ExecutorCommand::ScanReviews { project_id } => self.scan_reviews(project_id).await,

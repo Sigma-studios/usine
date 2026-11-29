@@ -776,11 +776,17 @@ impl AppState {
                     sel.set(None);
                 }
             }
-            ExecutorEventKind::ShowRequested => {
-                tracing::debug!("raising the window (card {})", evt.card_id);
+            ExecutorEventKind::ShowRequested { session_id } => {
+                tracing::debug!(
+                    "raising the window (card {}, session {session_id:?})",
+                    evt.card_id
+                );
                 crate::raise_window(&dioxus::desktop::window());
                 if !evt.card_id.is_nil() {
                     self.show_card(evt.card_id);
+                } else if let Some(id) = session_id {
+                    // What clicking it in the sessions list does.
+                    self.show_sessions(Some(id));
                 }
             }
         }

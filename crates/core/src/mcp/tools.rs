@@ -23,6 +23,7 @@ use uuid::Uuid;
 use super::Ctx;
 use crate::domain::config::ProjectConfig;
 use crate::domain::model::{Card, CardOrigin, CardState, Project};
+use crate::domain::session::Session;
 use crate::infra::persistence::Store;
 use crate::ExecutorCommand;
 
@@ -556,6 +557,13 @@ fn resolve_project(store: &Store, needle: &str) -> std::result::Result<Project, 
 pub(super) fn resolve_card(store: &Store, needle: &str) -> std::result::Result<Card, String> {
     let items = store.list_cards().map_err(|e| e.to_string())?;
     resolve(needle, "card", items, |c| c.id, |c| c.title.as_str())
+}
+
+/// A one-off session, matched like a card. Only `usine/show` uses it: no tool
+/// reaches sessions.
+pub(super) fn resolve_session(store: &Store, needle: &str) -> std::result::Result<Session, String> {
+    let items = store.list_sessions().map_err(|e| e.to_string())?;
+    resolve(needle, "session", items, |s| s.id, |s| s.title.as_str())
 }
 
 // ---------------------------------------------------------------------------

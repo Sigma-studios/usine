@@ -16,10 +16,12 @@ use std::time::Duration;
 use futures::channel::mpsc;
 use futures::StreamExt;
 use serde_json::{json, Value};
-use usine_core::mcp::{hand_off, handle_line, serve, socket_path, Ctx, HandOff};
+use usine_core::mcp::{hand_off, handle_line, serve, socket_path, Ctx, HandOff, Open};
 use usine_core::{
-    Card, CardOrigin, CardState, DesignSub, ExecutorCommand, Project, ProjectConfig, RunSub, Store,
+    Card, CardOrigin, CardState, DesignSub, Effort, ExecutorCommand, ModelSpec, Project,
+    ProjectConfig, Provider, RunSub, Session, SessionAccess, SessionStatus, Store,
 };
+use uuid::Uuid;
 
 /// A `Ctx` whose command channel is drained by a task that applies the
 /// persistence commands, standing in for the executor's own handlers.
@@ -660,7 +662,10 @@ async fn show_forwards_to_the_executor_and_is_not_a_tool() {
     assert_eq!(resp["result"]["card"]["id"], card.id.to_string());
     assert_eq!(resp["result"]["card"]["title"], "Fix the widget");
     match rx.try_recv() {
-        Ok(ExecutorCommand::Show { card_id }) => assert_eq!(card_id, Some(card.id)),
+        Ok(ExecutorCommand::Show {
+            card_id,
+            session_id: None,
+        }) => assert_eq!(card_id, Some(card.id)),
         other => panic!("expected a Show command, got {other:?}"),
     }
 
@@ -668,7 +673,10 @@ async fn show_forwards_to_the_executor_and_is_not_a_tool() {
     let resp = rpc(&ctx, "usine/show", json!({})).await;
     assert_eq!(resp["result"]["card"], Value::Null, "{resp}");
     match rx.try_recv() {
-        Ok(ExecutorCommand::Show { card_id: None }) => {}
+        Ok(ExecutorCommand::Show {
+            card_id: None,
+            session_id: None,
+        }) => {}
         other => panic!("expected a card-less Show, got {other:?}"),
     }
 
@@ -697,7 +705,7 @@ async fn hand_off_reaches_a_live_instance_and_only_a_live_one() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mcp.sock");
     let blocking = |card: Option<&'static str>, path: PathBuf| {
-        tokio::task::spawn_blocking(move || hand_off(&path, card))
+        tokio::task::spawn_blocking(move || hand_off(&path, card.map(Open::Card)))
     };
 
     assert_eq!(
@@ -726,6 +734,72 @@ async fn hand_off_reaches_a_live_instance_and_only_a_live_one() {
         other => panic!("expected a refusal, got {other:?}"),
     }
     server.abort();
+}
+
+/// Sessions: `usine/show` opens one like a card, and `usine/sessions` lists
+/// the ones waiting on the user (idle, not archived, not blocked) — neither is
+/// a tool.
+#[tokio::test]
+async fn show_and_list_sessions() {
+    let store = Store::open_in_memory().unwrap();
+    let new_session = |prompt: &str, status: SessionStatus| {
+        let mut s = Session::new(
+            Uuid::new_v4(),
+            PathBuf::from("/tmp/demo"),
+            Provider::Claude,
+            ModelSpec::new("opus", Effort::High),
+            SessionAccess::default(),
+            prompt,
+            Vec::new(),
+        );
+        s.status = status;
+        store.upsert_session(&s).unwrap();
+        s
+    };
+    let done = new_session("Summarise the logs", SessionStatus::Finished);
+    new_session("Still going", SessionStatus::Running);
+    let mut archived = new_session("Old chat", SessionStatus::Finished);
+    archived.archived = true;
+    store.upsert_session(&archived).unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded::<ExecutorCommand>();
+    let ctx = Ctx { store, cmd_tx: tx };
+
+    let resp = rpc(&ctx, "usine/sessions", json!({})).await;
+    let listed = resp["result"]["sessions"].as_array().expect("sessions");
+    assert_eq!(listed.len(), 1, "{resp}");
+    assert_eq!(listed[0]["id"], done.id.to_string());
+    assert_eq!(listed[0]["status"], "finished");
+
+    let prefix = done.id.to_string()[..8].to_string();
+    let resp = rpc(&ctx, "usine/show", json!({ "session": prefix })).await;
+    assert_eq!(
+        resp["result"]["session"]["title"], "Summarise the logs",
+        "{resp}"
+    );
+    match rx.try_recv() {
+        Ok(ExecutorCommand::Show {
+            card_id: None,
+            session_id,
+        }) => assert_eq!(session_id, Some(done.id)),
+        other => panic!("expected a session Show, got {other:?}"),
+    }
+
+    let resp = rpc(&ctx, "usine/show", json!({ "card": "x", "session": "y" })).await;
+    assert_eq!(resp["error"]["code"], -32602, "{resp}");
+    let resp = rpc(&ctx, "usine/show", json!({ "session": "nope" })).await;
+    assert!(resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no session matching"));
+    assert!(rx.try_recv().is_err(), "a refused show must send nothing");
+
+    let resp = rpc(&ctx, "tools/list", json!({})).await;
+    assert!(!resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"].as_str().unwrap().contains("session")));
 }
 
 #[test]

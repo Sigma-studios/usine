@@ -713,13 +713,15 @@ pub enum ExecutorCommand {
     SetCreditBalance {
         usd: Option<f64>,
     },
-    /// Bring the window to the front and, given a card, open it. Sent by the
-    /// MCP server's `usine/show` (a second `usine` launch handing off to this
-    /// one), not by the UI. The window and the selection are the UI's, so the
+    /// Bring the window to the front and, given a card or a session, open it
+    /// (at most one of the two is set). Sent by the MCP server's `usine/show`
+    /// (a second `usine` launch handing off to this one, or the desktop's
+    /// bar), not by the UI. The window and the selection are the UI's, so the
     /// executor only echoes it back as [`ExecutorEventKind::ShowRequested`] —
     /// which is what gets it onto the one channel the UI listens to.
     Show {
         card_id: Option<Uuid>,
+        session_id: Option<Uuid>,
     },
 
     // --- one-off sessions (ad-hoc agent chats in any folder) --------------
@@ -1171,8 +1173,9 @@ pub enum ExecutorEventKind {
     /// A session was deleted.
     SessionDeleted { session_id: Uuid },
     /// Raise the window, and open the card when `card_id` on the event isn't
-    /// nil — the echo of [`ExecutorCommand::Show`].
-    ShowRequested,
+    /// nil, or else the session when `session_id` is set — the echo of
+    /// [`ExecutorCommand::Show`].
+    ShowRequested { session_id: Option<Uuid> },
 }
 
 impl ExecutorEvent {
@@ -1343,10 +1346,10 @@ impl ExecutorEvent {
             kind: ExecutorEventKind::SessionDeleted { session_id },
         }
     }
-    pub fn show_requested(card_id: Option<Uuid>) -> Self {
+    pub fn show_requested(card_id: Option<Uuid>, session_id: Option<Uuid>) -> Self {
         ExecutorEvent {
             card_id: card_id.unwrap_or_else(Uuid::nil),
-            kind: ExecutorEventKind::ShowRequested,
+            kind: ExecutorEventKind::ShowRequested { session_id },
         }
     }
     pub fn toast(card_id: Uuid, severity: Severity, message: impl Into<String>) -> Self {
