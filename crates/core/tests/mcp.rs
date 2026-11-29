@@ -496,6 +496,37 @@ async fn create_project_checks_the_path_before_adding_it() {
     assert!(msg.as_str().unwrap().contains("already on the board"));
 }
 
+/// A muted project says so, so an outside client can leave its cards out of an
+/// attention count the way the app's own badge does.
+#[tokio::test]
+async fn list_projects_reports_the_mute_flag() {
+    let store = Store::open_in_memory().unwrap();
+    let (loud, _) = seed(&store);
+    let quiet = Project::new(
+        "Quiet",
+        PathBuf::from("/tmp/quiet"),
+        ProjectConfig {
+            notifications_muted: true,
+            ..Default::default()
+        },
+    );
+    store.upsert_project(&quiet).unwrap();
+    let ctx = ctx(store);
+
+    let (projects, err) = call(&ctx, "list_projects", json!({})).await;
+    assert!(!err);
+    let muted = |id: uuid::Uuid| {
+        projects["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id.to_string())
+            .map(|p| p["notifications_muted"].clone())
+    };
+    assert_eq!(muted(loud.id), Some(json!(false)));
+    assert_eq!(muted(quiet.id), Some(json!(true)));
+}
+
 #[tokio::test]
 async fn an_ambiguous_reference_lists_the_candidates() {
     let store = Store::open_in_memory().unwrap();

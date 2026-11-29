@@ -453,6 +453,9 @@ async fn confirm(mut seen: impl FnMut() -> bool) -> bool {
 // Shaping
 // ---------------------------------------------------------------------------
 
+/// `notifications_muted` is there for clients that surface attention outside
+/// the app (a desktop bar, say): the app leaves a muted project's cards out of
+/// its own badge, and a client that can't see the flag would count them anyway.
 fn project_json(p: &Project, card_count: usize) -> Value {
     json!({
         "id": p.id,
@@ -460,6 +463,7 @@ fn project_json(p: &Project, card_count: usize) -> Value {
         "path": p.path,
         "base_branch": p.config.effective_base_branch(),
         "card_count": card_count,
+        "notifications_muted": p.config.notifications_muted,
     })
 }
 
