@@ -74,8 +74,9 @@ impl Forge for ApprovedWithBotBodyForge {
         e: ReviewEvent,
         b: &str,
         c: &[DraftComment],
+        commit: Option<&str>,
     ) -> usine_core::Result<()> {
-        SimForge.submit_review(r, n, e, b, c).await
+        SimForge.submit_review(r, n, e, b, c, commit).await
     }
     async fn list_reviewers(&self, r: &Path) -> usine_core::Result<Vec<String>> {
         SimForge.list_reviewers(r).await

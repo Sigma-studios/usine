@@ -189,6 +189,7 @@ pub trait Forge: Send + Sync {
         event: ReviewEvent,
         body: &str,
         comments: &[DraftComment],
+        commit: Option<&str>,
     ) -> Result<()>;
 
     /// Forge handles that can be requested as PR reviewers on this repo.
@@ -535,6 +536,7 @@ impl Forge for UnavailableForge {
         _: ReviewEvent,
         _: &str,
         _: &[DraftComment],
+        _commit: Option<&str>,
     ) -> Result<()> {
         self.err()
     }

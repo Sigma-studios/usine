@@ -499,6 +499,11 @@ impl Forge for AzureForge {
         event: ReviewEvent,
         body: &str,
         comments: &[DraftComment],
+        // Not pinned here (yet): Azure anchors a thread to a PR *iteration*,
+        // not a commit, and mapping the reviewed sha onto one needs checking
+        // against a live organization. Azure also posts thread by thread, so a
+        // moved line costs that one comment's anchor, not the whole review.
+        _commit: Option<&str>,
     ) -> Result<()> {
         let (me, _) = self.me().await?;
         // Not one atomic request as on GitHub: each comment is a thread, then

@@ -1487,6 +1487,14 @@ pub struct ReviewTask {
     #[serde(default)]
     pub guidance: String,
     pub worktree_path: Option<PathBuf>,
+    /// Full sha of the PR head the latest review run read. Publishing anchors
+    /// the drafts against this commit and pins the forge review to it, so a
+    /// push by the author after the review can't make GitHub refuse the whole
+    /// review over a line that no longer exists. `None` for tasks reviewed
+    /// before this was recorded — publish then falls back to the local review
+    /// branch. `#[serde(default)]` keeps those tasks loadable.
+    #[serde(default)]
+    pub reviewed_sha: Option<String>,
     /// Stable id minted at task creation, surfaced to providers via `RunConfig`.
     pub session_id: Uuid,
     /// Provider session id of the most recent review run (for `--resume`).
@@ -1524,6 +1532,7 @@ impl ReviewTask {
             status: ReviewStatus::ToReview,
             guidance: String::new(),
             worktree_path: None,
+            reviewed_sha: None,
             session_id: Uuid::new_v4(),
             last_session: None,
             cost: Cost::ZERO,

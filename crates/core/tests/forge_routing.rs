@@ -88,8 +88,9 @@ impl Forge for Named {
         e: ReviewEvent,
         b: &str,
         c: &[DraftComment],
+        commit: Option<&str>,
     ) -> usine_core::Result<()> {
-        SimForge.submit_review(r, n, e, b, c).await
+        SimForge.submit_review(r, n, e, b, c, commit).await
     }
     async fn list_submitted_reviews(
         &self,

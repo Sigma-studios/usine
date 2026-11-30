@@ -111,7 +111,7 @@ pub fn anchor_drafts(data: &DiffData, drafts: &[DraftComment]) -> DraftAnchors {
 /// and leaves the line-anchored rest for GitHub to judge.
 pub fn fold_unanchorable(
     diff: Option<&DiffData>,
-    drafts: Vec<DraftComment>,
+    mut drafts: Vec<DraftComment>,
     body: &str,
 ) -> (Vec<DraftComment>, String) {
     let postable: Vec<bool> = match diff {
@@ -120,9 +120,18 @@ pub fn fold_unanchorable(
             // and unplaced drafts both fold.
             let anchors = anchor_drafts(data, &drafts);
             let mut ok = vec![false; drafts.len()];
-            for indices in anchors.by_line.values() {
+            for (&(fi, _, _), indices) in &anchors.by_line {
+                // A draft may have named a renamed file by its old path, which
+                // `anchor_drafts` accepts — but the forge resolves `path` on
+                // the new side only, so post it under the file's new path.
+                let new_path = data.files[fi].new_path.as_deref();
                 for &ci in indices {
                     ok[ci] = true;
+                    if let Some(p) = new_path {
+                        if drafts[ci].path != p {
+                            drafts[ci].path = p.to_string();
+                        }
+                    }
                 }
             }
             ok
@@ -133,22 +142,38 @@ pub fn fold_unanchorable(
         let mut ok = postable.into_iter();
         drafts.into_iter().partition(|_| ok.next().unwrap_or(false))
     };
+    (inline, fold_into_body(&folded, body))
+}
+
+/// Fold *every* draft into the review body, line-anchored ones included.
+///
+/// The fallback for a review that can't be pinned to the commit its drafts
+/// were written against (the forge refused that commit — typically force-pushed
+/// away): the line numbers can't be trusted against the PR's current code, so
+/// none goes inline. Same `path:line` format as [`fold_unanchorable`].
+pub fn fold_all(drafts: &[DraftComment], body: &str) -> String {
+    fold_into_body(drafts, body)
+}
+
+/// Append `folded` to `body` as a "couldn't be attached" list, each with its
+/// `path:line`. Returns `body` unchanged when there's nothing to fold.
+fn fold_into_body(folded: &[DraftComment], body: &str) -> String {
     if folded.is_empty() {
-        return (inline, body.to_string());
+        return body.to_string();
     }
     let mut out = body.trim_end().to_string();
     if !out.is_empty() {
         out.push_str("\n\n---\n");
     }
     out.push_str("Comments that couldn't be attached to a diff line:\n");
-    for d in &folded {
+    for d in folded {
         out.push('\n');
         match d.line {
             Some(l) => out.push_str(&format!("**`{}:{l}`** — {}\n", d.path, d.body)),
             None => out.push_str(&format!("**`{}`** — {}\n", d.path, d.body)),
         }
     }
-    (inline, out)
+    out
 }
 
 #[cfg(test)]
@@ -366,5 +391,30 @@ mod tests {
         assert_eq!(inline.len(), 1);
         assert_eq!(inline[0].line, Some(400));
         assert!(body.contains("**`src/b.rs`**"));
+    }
+
+    /// GitHub resolves `path` on the new side only: a draft that named a
+    /// renamed file by its old path stays inline, re-pathed to the new name.
+    #[test]
+    fn fold_posts_a_renamed_files_comment_under_its_new_path() {
+        let mut f = file("src/new.rs", &[Some(3)]);
+        f.old_path = Some("src/old.rs".into());
+        f.status = FileStatus::Renamed;
+        let data = DiffData { files: vec![f] };
+        let (inline, body) =
+            fold_unanchorable(Some(&data), vec![draft("src/old.rs", Some(3))], "S");
+        assert_eq!(inline.len(), 1);
+        assert_eq!(inline[0].path, "src/new.rs");
+        assert_eq!(body, "S");
+    }
+
+    #[test]
+    fn fold_all_moves_every_draft_into_the_body() {
+        let drafts = vec![draft("src/a.rs", Some(35)), draft("src/b.rs", None)];
+        let body = fold_all(&drafts, "Summary.");
+        assert!(body.starts_with("Summary.\n\n---\n"));
+        assert!(body.contains("**`src/a.rs:35`**"));
+        assert!(body.contains("**`src/b.rs`**"));
+        assert_eq!(fold_all(&[], "Summary."), "Summary.");
     }
 }

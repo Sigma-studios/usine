@@ -808,7 +808,18 @@ pub fn parse_mergeable(raw: &str) -> Mergeable {
 /// and a comment with neither `line` nor `position` fails the whole review with
 /// HTTP 422 — so a line-less draft is the caller's to fold into `body` first
 /// (see [`crate::diff::fold_unanchorable`]).
-pub fn review_payload(event: ReviewEvent, body: &str, comments: &[DraftComment]) -> Value {
+///
+/// `commit` pins the review to the PR commit the comments were written
+/// against. Without it GitHub resolves every `line` against the PR's *latest*
+/// commit, so a push after the review ran can delete a commented line and the
+/// whole review is refused ("Line could not be resolved"). Pinned, GitHub
+/// accepts it and shows such comments as outdated.
+pub fn review_payload(
+    event: ReviewEvent,
+    body: &str,
+    comments: &[DraftComment],
+    commit: Option<&str>,
+) -> Value {
     let comments_json: Vec<Value> = comments
         .iter()
         .filter_map(|c| {
@@ -818,11 +829,15 @@ pub fn review_payload(event: ReviewEvent, body: &str, comments: &[DraftComment])
             }))
         })
         .collect();
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "event": event.api_value(),
         "body": body,
         "comments": comments_json,
-    })
+    });
+    if let Some(sha) = commit.filter(|s| !s.is_empty()) {
+        payload["commit_id"] = Value::String(sha.to_string());
+    }
+    payload
 }
 
 /// Submit a review on a PR. The JSON body (event + inline comments) is passed on
@@ -1129,8 +1144,9 @@ impl Forge for GhForge {
         event: ReviewEvent,
         body: &str,
         comments: &[DraftComment],
+        commit: Option<&str>,
     ) -> Result<()> {
-        let stdin = serde_json::to_string(&review_payload(event, body, comments))?;
+        let stdin = serde_json::to_string(&review_payload(event, body, comments, commit))?;
         run_gh_stdin(repo, &submit_review_args(pr_number), &stdin)
             .await
             .map(|_| ())
@@ -2231,6 +2247,7 @@ mod tests {
             ReviewEvent::RequestChanges,
             "summary",
             &[draft("src/a.rs", Some(12), "nit")],
+            None,
         );
         assert_eq!(payload["event"], "REQUEST_CHANGES");
         assert_eq!(payload["body"], "summary");
@@ -2252,11 +2269,25 @@ mod tests {
                 draft("src/a.rs", Some(3), "inline"),
                 draft("src/b.rs", None, "file-level"),
             ],
+            None,
         );
         let comments = payload["comments"].as_array().unwrap();
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0]["line"], 3);
         assert!(!payload.to_string().contains("subject_type"));
+    }
+
+    /// The reviewed commit pins the review, so GitHub resolves lines against
+    /// the diff the comments were written for rather than the PR's latest push.
+    #[test]
+    fn review_payload_pins_the_reviewed_commit() {
+        let c = [draft("src/a.rs", Some(35), "x")];
+        let pinned = review_payload(ReviewEvent::Comment, "s", &c, Some("23a73ee0"));
+        assert_eq!(pinned["commit_id"], "23a73ee0");
+        let unpinned = review_payload(ReviewEvent::Comment, "s", &c, None);
+        assert!(unpinned.get("commit_id").is_none());
+        let empty = review_payload(ReviewEvent::Comment, "s", &c, Some(""));
+        assert!(empty.get("commit_id").is_none());
     }
 
     /// `gh api` puts the API's error body (the *reason*) on stdout and only a

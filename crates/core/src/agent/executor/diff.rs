@@ -117,10 +117,19 @@ impl Executor {
             );
         }
 
+        // A review awaiting validation shows the commit its drafts were written
+        // against — the one publishing anchors them on and pins the review to —
+        // so the viewer's unplaced-comments banner agrees with what publishing
+        // will do even after the author pushed again.
+        let pinned_task =
+            matches!(task.status, ReviewStatus::AwaitingValidation { .. }).then(|| task.clone());
         let repo = project.path.clone();
         let computed = tokio::task::spawn_blocking(move || {
             let base = remote_tracking_base(&repo, &base);
-            compute_branch_diff(&repo, &base, &branch)
+            let target = pinned_task
+                .and_then(|t| super::pr_review::reviewed_commit(&t, &repo))
+                .unwrap_or(branch);
+            compute_branch_diff(&repo, &base, &target)
         })
         .await;
 

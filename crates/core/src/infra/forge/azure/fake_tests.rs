@@ -570,6 +570,7 @@ async fn a_resent_review_skips_what_landed_and_casts_the_vote() {
                 draft("src/a.rs", Some(3), "First"),
                 draft("src/b.rs", Some(9), "Second"),
             ],
+            None,
         )
         .await
         .unwrap();

@@ -2,7 +2,7 @@
 //! read-only review agent in a worktree, and publishing the drafted review.
 
 use super::*;
-use crate::diff::{compute_branch_diff, fold_unanchorable, DiffData};
+use crate::diff::{compute_branch_diff, fold_all, fold_unanchorable, DiffData};
 use crate::infra::git::remote_tracking_base;
 use futures::future::BoxFuture;
 
@@ -568,10 +568,28 @@ impl Executor {
         let wt = self
             .prepare_review_worktree(review_id, resume.is_none())
             .await?;
+        self.record_reviewed_sha(review_id, &wt)?;
         let task = self.store.get_review_task(review_id)?;
         let project = self.store.get_project(task.project_id)?;
         self.launch_review(&task, &project, wt, run_id, slot, resume)
             .await
+    }
+
+    /// Remember which PR commit this review run reads — the full sha of the
+    /// checkout's HEAD. Publishing anchors the drafts on it and pins the forge
+    /// review to it (see [`ReviewTask::reviewed_sha`]). A continued run reuses
+    /// the same checkout and rewrites the same value.
+    fn record_reviewed_sha(&self, review_id: Uuid, wt: &Path) -> Result<()> {
+        let sha = crate::infra::git::ref_sha(wt, "HEAD");
+        let updated = self.store.mutate_review_task(review_id, |t| {
+            t.reviewed_sha = sha.clone();
+            t.updated_at = now_millis();
+            Ok(())
+        })?;
+        let _ = self
+            .evt_tx
+            .unbounded_send(ExecutorEvent::review_task_updated(updated));
+        Ok(())
     }
 
     /// Record the PR head a fix run is based on, once the worktree is built.
@@ -796,6 +814,14 @@ impl Executor {
     ///
     /// The posting half of [`Self::publish_review`], shared with
     /// [`Self::publish_review_and_fix`] so both surfaces post identically.
+    ///
+    /// `reviewed` is the commit the drafts were written against (see
+    /// [`reviewed_commit`]): they're anchored against its diff and the review
+    /// is pinned to it, so GitHub resolves every line against the same diff we
+    /// checked — not against whatever the author pushed since. Should the forge
+    /// refuse that commit (force-pushed away), the review goes out once more
+    /// unpinned with *every* draft folded into the body: old line numbers can't
+    /// be trusted against the new code, and nothing is lost.
     async fn submit_drafts(
         &self,
         task: &ReviewTask,
@@ -803,8 +829,23 @@ impl Executor {
         selected: Vec<DraftComment>,
         event: ReviewEvent,
         body: &str,
+        reviewed: Option<String>,
     ) -> Result<usize> {
         let n_selected = selected.len();
+        // Pin only what the recorded commit belongs to: drafts to place on lines,
+        // or a review awaiting validation. A bare approve straight from
+        // `ToReview` has nothing to place, and its "reviewed" commit may be a
+        // stale sha kept from an earlier review or whatever the diff viewer last
+        // fetched — pinning it would only point the approval at a past commit,
+        // which repos dismissing stale approvals may not count.
+        let reviewed = reviewed.filter(|_| {
+            !selected.is_empty() || matches!(task.status, ReviewStatus::AwaitingValidation { .. })
+        });
+        // Only GitHub honours the pin and posts in one atomic request; Azure
+        // ignores `commit` and posts thread by thread, so retrying there can't
+        // help and would duplicate threads already posted before a failure.
+        let retry_unpinned = reviewed.is_some()
+            && project.config.effective_forge() == crate::domain::config::ForgeKind::GitHub;
         // Tag before folding, so a comment that ends up in the review body
         // carries its criticality there too.
         let selected = crate::agent::review::tagged_drafts(&selected);
@@ -813,14 +854,45 @@ impl Executor {
         let diff = if selected.is_empty() {
             None
         } else {
-            self.anchoring_diff(task, project).await
+            self.anchoring_diff(task, project, reviewed.as_deref())
+                .await
         };
-        let (inline, body) = fold_unanchorable(diff.as_ref(), selected, body);
+        let (inline, folded_body) = fold_unanchorable(diff.as_ref(), selected.clone(), body);
         let folded = n_selected - inline.len();
-        self.forge_for(project)
-            .submit_review(&project.path, task.pr_number, event, &body, &inline)
-            .await?;
-        Ok(folded)
+        let forge = self.forge_for(project);
+        let pinned = forge
+            .submit_review(
+                &project.path,
+                task.pr_number,
+                event,
+                &folded_body,
+                &inline,
+                reviewed.as_deref(),
+            )
+            .await;
+        match pinned {
+            Ok(()) => Ok(folded),
+            Err(e) if retry_unpinned && refused_commit(&e) => {
+                tracing::warn!(
+                    "publish #{}: the forge refused reviewed commit {}, publishing unpinned \
+                     with every comment in the summary: {e}",
+                    task.pr_number,
+                    reviewed.as_deref().unwrap_or_default()
+                );
+                forge
+                    .submit_review(
+                        &project.path,
+                        task.pr_number,
+                        event,
+                        &fold_all(&selected, body),
+                        &[],
+                        None,
+                    )
+                    .await?;
+                Ok(n_selected)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Publish the checked, edited drafted comments as a single GitHub review, tear
@@ -843,8 +915,9 @@ impl Executor {
         let task = self.store.get_review_task(review_id)?;
         let project = self.store.get_project(task.project_id)?;
         let selected: Vec<DraftComment> = drafts.into_iter().filter(|d| d.selected).collect();
+        let reviewed = reviewed_commit(&task, &project.path);
         let folded = self
-            .submit_drafts(&task, &project, selected, event, &body)
+            .submit_drafts(&task, &project, selected, event, &body, reviewed)
             .await?;
 
         if let Some(wt) = task.worktree_path.clone() {
@@ -942,6 +1015,11 @@ impl Executor {
             }
         }
 
+        // Read before the rebuild below moves the branch: the drafts were
+        // written against this commit, so it's what they're anchored on and
+        // what the review is pinned to — not the live head fetched next.
+        let reviewed = reviewed_commit(&task, &project.path);
+
         // The drafts may be minutes old: rebuild the checkout on the live PR
         // head so the fix commits on top of what the branch is now.
         let _ = self.stop_review_preview(review_id).await;
@@ -956,6 +1034,7 @@ impl Executor {
                 crate::agent::review::pledged_drafts(&selected),
                 event,
                 &format!("{body}{}", crate::agent::review::FIX_PLEDGE_SUMMARY),
+                reviewed,
             )
             .await?;
 
@@ -1422,14 +1501,22 @@ impl Executor {
     /// with every line-anchored comment inline and GitHub as the judge (whose
     /// verdict the forge error now carries in full).
     ///
-    /// The PR head is *not* refetched here: its local branch is checked out in
-    /// the review worktree until after the publish, so a fetch into it would be
-    /// refused — and the drafts were written against that checkout anyway, so
-    /// it's also the honest base for anchoring them. Only the base's
-    /// remote-tracking ref is refreshed (harmless, and a stale base widens the
-    /// diff into keeping anchors GitHub would refuse).
-    async fn anchoring_diff(&self, task: &ReviewTask, project: &Project) -> Option<DiffData> {
-        let branch = task.local_branch();
+    /// The diff's head is `reviewed` — the commit the drafts were written
+    /// against, which the review is also pinned to, so this and GitHub judge
+    /// the same diff — or the local review branch when there's none. The PR
+    /// head is *not* refetched: the author's later pushes are exactly what the
+    /// drafts must not be anchored against. Only the base's remote-tracking ref
+    /// is refreshed (harmless, and a stale base widens the diff into keeping
+    /// anchors GitHub would refuse).
+    async fn anchoring_diff(
+        &self,
+        task: &ReviewTask,
+        project: &Project,
+        reviewed: Option<&str>,
+    ) -> Option<DiffData> {
+        let branch = reviewed
+            .map(str::to_string)
+            .unwrap_or_else(|| task.local_branch());
         let base = task.diff_base(project.config.effective_base_branch());
         if let Err(e) = self.git.fetch(&project.path, "origin").await {
             tracing::warn!(
@@ -1739,4 +1826,27 @@ fn fail_review_task(
     })?;
     let _ = evt_tx.unbounded_send(ExecutorEvent::review_task_updated(updated));
     Ok(())
+}
+
+/// The full sha of the commit a review's drafts were written against: the one
+/// its latest run recorded, else — for a task reviewed before that was recorded
+/// — whatever its local review branch points at (only a review run or a
+/// "publish & fix" moves it). `None` when neither resolves in `repo`.
+pub(super) fn reviewed_commit(task: &ReviewTask, repo: &Path) -> Option<String> {
+    task.reviewed_sha
+        .as_deref()
+        .and_then(|sha| crate::infra::git::ref_sha(repo, sha))
+        .or_else(|| {
+            crate::infra::git::ref_sha(repo, &format!("refs/heads/{}", task.local_branch()))
+        })
+}
+
+/// Whether a forge error is the refusal of a review's pinned `commit_id` (it
+/// was force-pushed out of the PR), as opposed to any other rejection. The
+/// wording is matched loosely — a 422 that mentions the commit — and a plain
+/// line-placement failure ("Line could not be resolved") doesn't match, so the
+/// unpinned retry never masks one.
+fn refused_commit(e: &CoreError) -> bool {
+    let msg = e.to_string().to_ascii_lowercase();
+    msg.contains("422") && msg.contains("commit")
 }

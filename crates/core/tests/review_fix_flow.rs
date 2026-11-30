@@ -136,6 +136,7 @@ impl Forge for RecordingForge {
         _: ReviewEvent,
         body: &str,
         comments: &[DraftComment],
+        _commit: Option<&str>,
     ) -> Result<()> {
         let mut log = self.log.lock().unwrap();
         log.submitted = true;

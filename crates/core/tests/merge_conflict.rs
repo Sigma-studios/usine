@@ -80,8 +80,9 @@ impl Forge for RefusingForge {
         e: ReviewEvent,
         b: &str,
         c: &[DraftComment],
+        commit: Option<&str>,
     ) -> usine_core::Result<()> {
-        SimForge.submit_review(r, n, e, b, c).await
+        SimForge.submit_review(r, n, e, b, c, commit).await
     }
     async fn list_reviewers(&self, r: &Path) -> usine_core::Result<Vec<String>> {
         SimForge.list_reviewers(r).await
@@ -1244,7 +1245,10 @@ async fn merge_ref_keeps_a_staged_but_uncommitted_resolution() {
     assert!(!out.status.success(), "the hand-made merge must conflict");
     std::fs::write(wt.join("a.txt"), "resolved\n").unwrap();
     git(&wt, &["add", "a.txt"]);
-    assert_eq!(git_out(&wt, &["diff", "--name-only", "--diff-filter=U"]), "");
+    assert_eq!(
+        git_out(&wt, &["diff", "--name-only", "--diff-filter=U"]),
+        ""
+    );
 
     RealGit
         .merge_ref(&wt, "dev")

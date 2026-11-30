@@ -130,6 +130,7 @@ impl Forge for SimForge {
         _event: ReviewEvent,
         _body: &str,
         _comments: &[DraftComment],
+        _commit: Option<&str>,
     ) -> Result<()> {
         Ok(())
     }
