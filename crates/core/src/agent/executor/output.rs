@@ -35,7 +35,14 @@ impl OutputTail {
         Arc::new(Mutex::new(Self::new(max_lines, max_bytes)))
     }
 
-    pub(super) fn push(&mut self, mut line: String) {
+    pub(super) fn push(&mut self, line: String) {
+        let line_was_empty = line.is_empty();
+        let mut line = strip_terminal_codes(&line);
+        // A line that was only control codes (a title reset) said nothing;
+        // a genuinely blank one is kept, as before.
+        if line.is_empty() && !line_was_empty {
+            return;
+        }
         // A single line over the byte cap (a one-line JSON log with a stack, a
         // minified-bundle error) would otherwise evict itself along with
         // everything else — keep its end instead, it's usually the error.
@@ -75,6 +82,51 @@ impl OutputTail {
 }
 
 pub(super) type SharedTail = Arc<Mutex<OutputTail>>;
+
+/// `line` without terminal control sequences: colors and cursor moves (CSI,
+/// `ESC [ … final`), window titles and hyperlinks (OSC, `ESC ] … BEL|ESC \`),
+/// other `ESC x` pairs, and stray control characters. The tail is quoted as
+/// plain text, where those are noise, and a login shell can print one even
+/// when its script printed nothing: NixOS's `/etc/bash_logout` resets the
+/// title (`ESC ] 0 ; BEL`) on every exit, which would hide the "printed
+/// nothing" hint behind an empty-looking quote.
+fn strip_terminal_codes(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                // CSI: parameter and intermediate bytes, up to a final byte.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC (and the DCS/SOS/PM/APC strings, ended the same way):
+                // up to BEL or ST (`ESC \`).
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Any other escape is ESC plus one character.
+                _ => {}
+            },
+            '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Forward a child stream's lines to the UI transcript live (not persisted —
 /// command output can be voluminous) while also collecting the bounded tail.
@@ -136,6 +188,19 @@ mod tests {
         assert_eq!(tail.render(), "…(output truncated)\n-error");
         tail.push("ok".into());
         assert_eq!(tail.render(), "…(output truncated)\nok");
+    }
+
+    #[test]
+    fn terminal_codes_are_stripped() {
+        let mut tail = OutputTail::new(5, 1024);
+        // NixOS's bash_logout title reset, on a line of its own.
+        tail.push("\x1b]0;\x07".into());
+        assert_eq!(tail.render(), "");
+        tail.push(
+            "\x1b[1m\x1b[31merror\x1b[0m: boom\tat\x1b]8;;http://x\x1b\\ link\x1b]8;;\x1b\\\r"
+                .into(),
+        );
+        assert_eq!(tail.render(), "error: boom\tat link");
     }
 
     #[test]
