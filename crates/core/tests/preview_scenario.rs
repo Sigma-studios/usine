@@ -45,6 +45,21 @@ where
     }
 }
 
+/// Whether the app's run script got as far as marking that it started.
+/// `Running` goes out as soon as the process is spawned — there is no readiness
+/// probe — so the `touch` may still be behind the shell's login profile; give
+/// it a bounded moment rather than racing it.
+async fn app_started(worktree: &Path) -> bool {
+    let marker = worktree.join("app-started");
+    for _ in 0..100 {
+        if marker.exists() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 /// Wait for the card's preview to settle on `Running` or `Failed`.
 async fn wait_settled(
     rx: &mut UnboundedReceiver<ExecutorEvent>,
@@ -126,7 +141,7 @@ async fn a_stored_script_is_restored_and_replayed_once_per_fresh_start() {
         "restored from the card"
     );
     assert_eq!(count_lines(&wt.path().join("scenario-runs")), 1);
-    assert!(wt.path().join("app-started").exists());
+    assert!(app_started(wt.path()).await, "the app should start");
 
     handle.send(ExecutorCommand::RelaunchPreview { card_id });
     assert_eq!(wait_settled(&mut rx, card_id).await, PreviewStatus::Running);
@@ -198,7 +213,7 @@ async fn no_setup_script_skips_the_scenario() {
     handle.send(ExecutorCommand::StartPreview { card_id });
     assert_eq!(wait_settled(&mut rx, card_id).await, PreviewStatus::Running);
     assert!(!wt.path().join("scenario-ran").exists());
-    assert!(wt.path().join("app-started").exists());
+    assert!(app_started(wt.path()).await, "the app should start");
     let saved = store.load_transcript(card_id).unwrap().join("\n");
     assert!(saved.contains("scenario script skipped"), "{saved}");
     handle.send(ExecutorCommand::StopPreview { card_id });

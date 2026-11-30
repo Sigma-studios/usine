@@ -324,6 +324,7 @@ async fn proceed_anyway_reruns_the_plan_with_the_note() {
     rig.handle.send(ExecutorCommand::ProceedAnyway {
         card_id: rig.card_id,
         note: "I want it in the context menu too".into(),
+        reconsider: false,
     });
     let state = wait_state(&mut rig, |s| {
         matches!(s, CardState::Designing(DesignSub::AwaitingApproval { .. }))
@@ -354,6 +355,7 @@ async fn proceed_anyway_reruns_the_implementation_and_stop_returns_to_the_verdic
     rig.handle.send(ExecutorCommand::ProceedAnyway {
         card_id: rig.card_id,
         note: String::new(),
+        reconsider: false,
     });
     wait_state(&mut rig, |s| {
         matches!(s, CardState::Implementing(RunSub::Running))
@@ -371,6 +373,110 @@ async fn proceed_anyway_reruns_the_implementation_and_stop_returns_to_the_verdic
     let prompts = rig.prompts.lock().unwrap();
     assert_eq!(prompts[1].0, RunMode::Implement);
     assert!(prompts[1].1.contains("no further detail given"));
+}
+
+#[tokio::test]
+async fn keep_talking_reevaluates_and_can_park_on_a_fresh_verdict() {
+    let mut rig = rig(ScriptGit::new(false, false), false, vec![VERDICT, VERDICT]);
+    rig.handle.send(ExecutorCommand::Start {
+        card_id: rig.card_id,
+    });
+    wait_state(&mut rig, |s| is_verdict(s, NoWorkPhase::Plan)).await;
+    rig.handle.send(ExecutorCommand::ProceedAnyway {
+        card_id: rig.card_id,
+        note: "Check the keyboard shortcut as well".into(),
+        reconsider: true,
+    });
+    wait_state(&mut rig, |s| {
+        matches!(s, CardState::Designing(DesignSub::Running))
+    })
+    .await;
+    // The agent sticks to its verdict: the card parks on it again, not Failed.
+    let state = wait_state(&mut rig, settled).await;
+    assert!(is_verdict(&state, NoWorkPhase::Plan), "{state:?}");
+    let prompts = rig.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].0, RunMode::Plan);
+    assert!(prompts[1].1.contains("Check the keyboard shortcut as well"));
+    assert!(prompts[1].1.contains("Re-evaluate"));
+    assert!(prompts[1].1.contains("src/menu.rs:42 already adds"));
+    assert!(!prompts[1].1.contains("Do the work"));
+    drop(prompts);
+    let card = rig.store.get_card(rig.card_id).unwrap();
+    assert!(card.qa_log.iter().any(|e| e.contains("keyboard shortcut")));
+}
+
+#[tokio::test]
+async fn keep_talking_can_lead_to_a_plan() {
+    let long_plan = format!("## Plan\n\n{}", "Step: do the thing properly. ".repeat(20));
+    let mut rig = rig(
+        ScriptGit::new(false, false),
+        false,
+        vec![VERDICT, long_plan.as_str()],
+    );
+    rig.handle.send(ExecutorCommand::Start {
+        card_id: rig.card_id,
+    });
+    wait_state(&mut rig, |s| is_verdict(s, NoWorkPhase::Plan)).await;
+    rig.handle.send(ExecutorCommand::ProceedAnyway {
+        card_id: rig.card_id,
+        note: "The entry is missing from the tray menu".into(),
+        reconsider: true,
+    });
+    let state = wait_state(&mut rig, settled).await;
+    assert!(
+        matches!(
+            state,
+            CardState::Designing(DesignSub::AwaitingApproval { .. })
+        ),
+        "{state:?}"
+    );
+}
+
+#[tokio::test]
+async fn keep_talking_with_a_blank_message_is_rejected() {
+    let mut rig = rig(ScriptGit::new(false, false), false, vec![VERDICT]);
+    rig.handle.send(ExecutorCommand::Start {
+        card_id: rig.card_id,
+    });
+    wait_state(&mut rig, |s| is_verdict(s, NoWorkPhase::Plan)).await;
+    rig.handle.send(ExecutorCommand::ProceedAnyway {
+        card_id: rig.card_id,
+        note: "   ".into(),
+        reconsider: true,
+    });
+    // The handler refuses it with an error toast, before any transition.
+    let message = loop {
+        let evt = tokio::time::timeout(Duration::from_secs(15), rig.rx.next())
+            .await
+            .expect("timed out waiting for the refusal")
+            .expect("event stream closed unexpectedly");
+        if evt.card_id != rig.card_id {
+            continue;
+        }
+        match evt.kind {
+            // (The verdict itself may also be announced by a toast.)
+            ExecutorEventKind::Toast { message, .. } if message.contains("write a message") => {
+                break message
+            }
+            ExecutorEventKind::CardUpdated(c) => {
+                assert!(
+                    is_verdict(&c.state, NoWorkPhase::Plan),
+                    "a blank message must not move the card: {:?}",
+                    c.state
+                );
+            }
+            _ => {}
+        }
+    };
+    assert!(message.contains("nothing to send"), "{message}");
+    let card = rig.store.get_card(rig.card_id).unwrap();
+    assert!(
+        is_verdict(&card.state, NoWorkPhase::Plan),
+        "{:?}",
+        card.state
+    );
+    assert_eq!(rig.prompts.lock().unwrap().len(), 1, "no new run");
 }
 
 #[tokio::test]
@@ -504,4 +610,48 @@ async fn mark_done_drops_the_branch_of_a_worktree_removed_by_hand() {
     let card = rig.store.get_card(rig.card_id).unwrap();
     assert_eq!(card.branch, None);
     assert!(git.deleted.lock().unwrap().contains(&branch));
+}
+
+#[tokio::test]
+async fn plan_anyway_after_keep_talking_keeps_the_earlier_rounds() {
+    let mut rig = rig(
+        ScriptGit::new(false, false),
+        false,
+        vec![VERDICT, VERDICT, VERDICT],
+    );
+    rig.handle.send(ExecutorCommand::Start {
+        card_id: rig.card_id,
+    });
+    wait_state(&mut rig, |s| is_verdict(s, NoWorkPhase::Plan)).await;
+    rig.handle.send(ExecutorCommand::ProceedAnyway {
+        card_id: rig.card_id,
+        note: "Check the keyboard shortcut as well".into(),
+        reconsider: true,
+    });
+    wait_state(&mut rig, |s| {
+        matches!(s, CardState::Designing(DesignSub::Running))
+    })
+    .await;
+    let state = wait_state(&mut rig, settled).await;
+    assert!(is_verdict(&state, NoWorkPhase::Plan), "{state:?}");
+    // Overrule with an empty box: the earlier round must still reach the agent.
+    rig.handle.send(ExecutorCommand::ProceedAnyway {
+        card_id: rig.card_id,
+        note: String::new(),
+        reconsider: false,
+    });
+    wait_state(&mut rig, |s| {
+        matches!(s, CardState::Designing(DesignSub::Running))
+    })
+    .await;
+    wait_state(&mut rig, settled).await;
+    let prompts = rig.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    let p = &prompts[2].1;
+    assert!(p.contains("Do the work"), "{p}");
+    assert!(
+        p.contains("User's reply: Check the keyboard shortcut as well"),
+        "{p}"
+    );
+    assert!(p.contains("Your earlier verdict (no work needed):"), "{p}");
 }

@@ -44,16 +44,21 @@ const PREVIEW_REQUEST_POLL: Duration = Duration::from_secs(3);
 
 /// Every usine runtime artifact a worktree can carry that must never land on
 /// the card's branch: the preview info file, the agent's preview-request
-/// sentinel, the card's scenario script (stored on the card instead), and the
-/// setup script's port-offset file. Registered in the repo's
+/// sentinel, the card's scenario script (stored on the card instead), the
+/// setup script's port-offset file, and the info file's write-then-rename
+/// staging copy (see [`write_preview_info`]). Registered in the repo's
 /// shared `info/exclude` so a `git add -A` — finalize's auto-commit, or one
 /// the agent runs itself — can't sweep them onto the branch.
 pub(super) const PREVIEW_EXCLUDES: &[&str] = &[
     crate::agent::testing::PREVIEW_INFO_FILE,
+    PREVIEW_INFO_STAGING,
     crate::agent::testing::PREVIEW_REQUEST_FILE,
     crate::agent::testing::SCENARIO_FILE,
     ".wt-offset",
 ];
+
+/// Where [`write_preview_info`] stages the info file before renaming it in.
+const PREVIEW_INFO_STAGING: &str = ".usine-preview.json.tmp";
 
 /// Outcome of the preview setup step: it either ran to completion, or a
 /// concurrent [`Executor::stop_preview`] reaped it mid-run.
@@ -253,9 +258,9 @@ impl Executor {
             // and why — otherwise a failed setup or scenario script reads as
             // "still setting up" for the rest of the run. A later start (the
             // agent's restart request) clears it before running again.
-            let _ = std::fs::write(
-                worktree.join(crate::agent::testing::PREVIEW_INFO_FILE),
-                crate::agent::testing::preview_failed_json(&e.to_string()),
+            write_preview_info(
+                &worktree,
+                &crate::agent::testing::preview_failed_json(&e.to_string()),
             );
             let _ = self.evt_tx.unbounded_send(ExecutorEvent::toast(
                 card_id,
@@ -599,10 +604,7 @@ impl Executor {
         // review-preview worktrees (which never pass through `launch`), and
         // it's idempotent.
         crate::infra::git::ensure_excluded(worktree, PREVIEW_EXCLUDES).await;
-        let _ = std::fs::write(
-            worktree.join(crate::agent::testing::PREVIEW_INFO_FILE),
-            crate::agent::testing::preview_info_json(&urls),
-        );
+        write_preview_info(worktree, &crate::agent::testing::preview_info_json(&urls));
 
         let addrs = urls
             .iter()
@@ -965,6 +967,18 @@ fn script_failure(what: &str, cmd: &str, status: impl std::fmt::Display, tail: &
         )
     } else {
         format!("{what} `{cmd}` failed ({status}):\n{tail}")
+    }
+}
+
+/// Best-effort write of a worktree's preview-info file, atomically: staged
+/// next to it, then renamed in. The agent polls this file while the app comes
+/// up, and a plain write — truncate, then fill — can be read in between as an
+/// empty file that isn't JSON.
+fn write_preview_info(worktree: &Path, contents: &str) {
+    let staging = worktree.join(PREVIEW_INFO_STAGING);
+    let info = worktree.join(crate::agent::testing::PREVIEW_INFO_FILE);
+    if std::fs::write(&staging, contents).is_ok() && std::fs::rename(&staging, &info).is_err() {
+        let _ = std::fs::remove_file(&staging);
     }
 }
 

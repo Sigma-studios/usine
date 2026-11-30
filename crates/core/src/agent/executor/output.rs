@@ -35,7 +35,12 @@ impl OutputTail {
         Arc::new(Mutex::new(Self::new(max_lines, max_bytes)))
     }
 
-    pub(super) fn push(&mut self, mut line: String) {
+    pub(super) fn push(&mut self, line: String) {
+        // Colours, cursor moves and window-title updates are for a terminal,
+        // not for a toast or a prompt — and a login shell can print a title
+        // sequence before the command even starts (NixOS's profile does), which
+        // would make a silent failure look like it said something.
+        let mut line = strip_terminal_escapes(&line);
         // A single line over the byte cap (a one-line JSON log with a stack, a
         // minified-bundle error) would otherwise evict itself along with
         // everything else — keep its end instead, it's usually the error.
@@ -76,6 +81,48 @@ impl OutputTail {
 
 pub(super) type SharedTail = Arc<Mutex<OutputTail>>;
 
+/// `line` without its terminal control sequences: CSI (`ESC [ … final`), OSC
+/// (`ESC ] … BEL` or `ESC ] … ESC \`) and two-byte `ESC x` escapes. An
+/// unterminated sequence runs to the end of the line, which is all a
+/// line-based reader can see of it anyway.
+fn strip_terminal_escapes(line: &str) -> String {
+    if !line.contains('\x1b') {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            // CSI: parameter/intermediate bytes, then one final byte.
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // OSC: up to BEL or the ST (`ESC \`).
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Forward a child stream's lines to the UI transcript live (not persisted —
 /// command output can be voluminous) while also collecting the bounded tail.
 pub(super) fn spawn_capture_reader<S: AsyncRead + Unpin + Send + 'static>(
@@ -108,6 +155,18 @@ pub(super) async fn drain(readers: Vec<tokio::task::JoinHandle<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_terminal_escapes() {
+        let mut tail = OutputTail::new(8, 1024);
+        // The title a login shell prints before the command runs.
+        tail.push("\x1b]0;\x07".to_string());
+        assert_eq!(tail.render(), "", "a title-only line is no output");
+        let mut tail = OutputTail::new(8, 1024);
+        tail.push("\x1b[1;31merror\x1b[0m: boom".to_string());
+        tail.push("\x1b]0;user@host: ~\x1b\\done".to_string());
+        assert_eq!(tail.render(), "error: boom\ndone");
+    }
 
     #[test]
     fn keeps_the_last_lines_with_a_marker() {

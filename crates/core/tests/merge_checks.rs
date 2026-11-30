@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,10 +22,11 @@ use usine_core::{
 };
 
 /// A forge whose PR reports `checks`, recording whether `merge` was reached.
-/// `merge_fails` makes the merge itself fail as a conflict (base = "dev"), for
+/// `checks` can change mid-test (see [`CheckedForge::set_checks`]), like a
+/// real PR's rollup after a push re-runs CI. `merge_fails` makes the merge itself fail as a conflict (base = "dev"), for
 /// proving a forced merge still goes through conflict detection.
 struct CheckedForge {
-    checks: CheckStatus,
+    checks: Mutex<CheckStatus>,
     merge_fails: bool,
     /// The PR was already merged (on GitHub directly): `merge` refuses like gh
     /// does, and `is_merged` answers true.
@@ -36,11 +37,15 @@ struct CheckedForge {
 impl CheckedForge {
     fn new(checks: CheckStatus) -> Self {
         CheckedForge {
-            checks,
+            checks: Mutex::new(checks),
             merge_fails: false,
             merged: false,
             merge_called: AtomicBool::new(false),
         }
+    }
+
+    fn set_checks(&self, checks: CheckStatus) {
+        *self.checks.lock().unwrap() = checks;
     }
 }
 
@@ -51,7 +56,8 @@ impl Forge for CheckedForge {
         _: &Path,
         _: u64,
     ) -> usine_core::Result<(CheckStatus, Vec<FailedCheck>)> {
-        let failed = if self.checks == CheckStatus::Failing {
+        let checks = *self.checks.lock().unwrap();
+        let failed = if checks == CheckStatus::Failing {
             vec![FailedCheck {
                 name: "test".into(),
                 workflow: "CI".into(),
@@ -60,7 +66,7 @@ impl Forge for CheckedForge {
         } else {
             Vec::new()
         };
-        Ok((self.checks, failed))
+        Ok((checks, failed))
     }
     async fn merge(&self, _: &Path, _: u64) -> usine_core::Result<()> {
         self.merge_called.store(true, Ordering::SeqCst);
@@ -320,7 +326,7 @@ async fn a_forced_merge_skips_the_checks_gate() {
 #[tokio::test]
 async fn a_forced_merge_still_surfaces_conflicts() {
     let forge = Arc::new(CheckedForge {
-        checks: CheckStatus::Failing,
+        checks: Mutex::new(CheckStatus::Failing),
         merge_fails: true,
         merged: false,
         merge_called: AtomicBool::new(false),
@@ -351,7 +357,7 @@ async fn a_forced_merge_still_surfaces_conflicts() {
 async fn an_already_merged_pr_is_not_gated_on_its_red_checks() {
     for status in [CheckStatus::Failing, CheckStatus::Pending] {
         let forge = Arc::new(CheckedForge {
-            checks: status,
+            checks: Mutex::new(status),
             merge_fails: false,
             merged: true,
             merge_called: AtomicBool::new(false),
@@ -412,7 +418,7 @@ fn fixing(
 async fn fixing_checks_hands_the_failures_to_an_agent() {
     let tmp = tempfile::tempdir().unwrap();
     let forge = Arc::new(CheckedForge::new(CheckStatus::Failing));
-    let (store, card, mut rx) = fixing(forge, tmp.path());
+    let (store, card, mut rx) = fixing(forge.clone(), tmp.path());
 
     wait_for(&mut rx, |e| match &e.kind {
         ExecutorEventKind::CardUpdated(c) if c.id == card.id => matches!(
@@ -423,6 +429,12 @@ async fn fixing_checks_hands_the_failures_to_an_agent() {
         _ => None,
     })
     .await;
+    // The fix run's push restarts CI, so from here on the forge reports the
+    // build as running. Left at `Failing`, the background CI poll — whose first
+    // tick can land after the card is back at the gate when the machine is
+    // loaded — would rightly read the stale red and overwrite the `Pending`
+    // this test asserts.
+    forge.set_checks(CheckStatus::Pending);
 
     // The sim run completes: its push re-triggers CI, so the card must come
     // back to `ReadyToMerge` showing `Pending` — not the stale `Failing` the

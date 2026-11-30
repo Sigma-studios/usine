@@ -1498,9 +1498,15 @@ impl Executor {
         }
     }
 
-    /// Overrule a `NothingToDo` verdict: re-run the phase that reached it, with
-    /// the verdict and the user's note as context.
-    pub(super) async fn proceed_anyway(&self, card_id: Uuid, note: String) -> Result<()> {
+    /// Re-run the phase that reached a `NothingToDo` verdict, with the verdict
+    /// and the user's note as context: overruling it (`reconsider: false`), or
+    /// asking the agent to re-evaluate with the user's message (`true`).
+    pub(super) async fn proceed_anyway(
+        &self,
+        card_id: Uuid,
+        note: String,
+        reconsider: bool,
+    ) -> Result<()> {
         let card = self.store.get_card(card_id)?;
         let CardState::NothingToDo {
             phase, explanation, ..
@@ -1510,10 +1516,23 @@ impl Executor {
                 "can only proceed anyway from a \"nothing to do\" verdict".into(),
             ));
         };
-        let extra = super::proceed_extra(&explanation, &note);
-        // Keep the user's note so a later "back to start" can fold it in.
+        let extra = if reconsider {
+            if note.trim().is_empty() {
+                return Err(CoreError::IllegalTransition(
+                    "nothing to send: write a message for the agent first".into(),
+                ));
+            }
+            // Read the log before recording this round so it isn't listed
+            // twice (once as an earlier round, once as the reply).
+            super::reconsider_extra(phase, &explanation, &card.qa_log, &note)
+        } else {
+            super::proceed_extra(&explanation, &card.qa_log, &note)
+        };
+        // Keep the user's note — paired with the verdict it answers, so a later
+        // round sees what the agent already said about it — for the next
+        // round's prompt and a later "back to start" fold.
         if !note.trim().is_empty() {
-            self.record_qa(card_id, note.trim().to_string());
+            self.record_qa(card_id, super::no_work_round_entry(&explanation, &note));
         }
         match phase {
             NoWorkPhase::Plan => {

@@ -196,11 +196,15 @@ pub enum ExecutorCommand {
         card_id: Uuid,
         feedback: String,
     },
-    /// Overrule a `NothingToDo` verdict: re-run the phase that concluded there
-    /// was nothing to do, with the user's (possibly empty) note.
+    /// Re-run the phase that concluded a `NothingToDo` verdict, with the
+    /// user's note. `reconsider: false` overrules the verdict ("do the work";
+    /// the note may be empty); `reconsider: true` keeps talking — the agent
+    /// re-evaluates with the user's (non-empty) message and either does the
+    /// work or answers with a fresh verdict.
     ProceedAnyway {
         card_id: Uuid,
         note: String,
+        reconsider: bool,
     },
     /// Fetch and triage PR review comments.
     FetchComments {

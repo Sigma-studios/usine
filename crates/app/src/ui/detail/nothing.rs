@@ -1,7 +1,8 @@
 //! The "nothing to do" panel: a plan or implement run concluded the card needs
 //! no code change (already implemented, or not actionable) and said why. Not an
-//! error — the user agrees and marks it done, overrules it with a note, or
-//! sends the card back to the starting block to reword the ask.
+//! error — the user agrees and marks it done, keeps talking (more instructions,
+//! and the agent decides again), overrules it, or sends the card back to the
+//! starting block to reword the ask.
 
 use dioxus::prelude::*;
 use usine_core::{ExecutorCommand, NoWorkKind, NoWorkPhase};
@@ -27,15 +28,25 @@ pub(super) fn NothingToDoPanel(
         NoWorkKind::AlreadyDone => "The agent found this is already implemented.",
         NoWorkKind::NotActionable => "The agent judged this request isn't actionable as written.",
     };
-    let (proceed_label, proceed_title) = match phase {
+    let (proceed_label, proceed_title, send_title) = match phase {
         NoWorkPhase::Plan => (
             "Plan anyway",
-            "Re-runs the design agent with its verdict and your note as context",
+            "Overrule the verdict: re-runs the design agent and tells it to plan, with your note (if any) as context",
+            "Re-runs the design agent with your message: it plans if there's work, or says again why there isn't",
         ),
         NoWorkPhase::Implement => (
             "Implement anyway",
-            "Re-runs the implementation with its verdict and your note as context",
+            "Overrule the verdict: re-runs the implementation and tells it to do the work, with your note (if any) as context",
+            "Re-runs the implementation with your message: it implements if there's work, or says again why there isn't",
         ),
+    };
+    let blank = note.read().trim().is_empty();
+    // One primary action at a time: agreeing (Mark done) while the box is
+    // empty, sending the message once the user has typed one.
+    let (done_class, send_class) = if blank {
+        ("btn primary", "btn")
+    } else {
+        ("btn", "btn primary")
     };
     let done_title = match phase {
         NoWorkPhase::Plan => "Agree with the agent: the card is finished, nothing to merge.",
@@ -61,41 +72,10 @@ pub(super) fn NothingToDoPanel(
             }
             div { class: "row",
                 button {
-                    class: "btn primary",
+                    class: "{done_class}",
                     title: "{done_title}",
                     onclick: move |_| state.send(ExecutorCommand::MarkDone { card_id }),
                     "Mark done"
-                }
-            }
-        }
-
-        div { class: "section", "data-submit-scope": "1",
-            h3 { "Disagree?" }
-            div { class: "field",
-                for g in [pushback.key()] {
-                    textarea {
-                        key: "{g}",
-                        placeholder: "Tell the agent what you actually want (optional)",
-                        initial_value: "{note.peek()}",
-                        oninput: move |e| {
-                            pushback.typed(&e.value());
-                            note.set(e.value());
-                        },
-                        onpaste: move |_| super::edit::attach_from_clipboard(state, card_id),
-                    }
-                }
-            }
-            div { class: "row",
-                button {
-                    class: "btn",
-                    "data-submit": "1",
-                    title: format!("{proceed_title} ({})", crate::ui::shortcuts::submit_hint()),
-                    onclick: move |_| {
-                        let text = note.read().trim().to_string();
-                        state.send(ExecutorCommand::ProceedAnyway { card_id, note: text });
-                        drafts::clear(card_id, "nothing.note", note, String::new());
-                    },
-                    "{proceed_label}"
                 }
                 button {
                     class: "btn subtle",
@@ -108,6 +88,59 @@ pub(super) fn NothingToDoPanel(
                         action: ConfirmAction::Send(ExecutorCommand::BackToStart { card_id }),
                     }),
                     "Back to start (edit prompt)"
+                }
+            }
+        }
+
+        div { class: "section", "data-submit-scope": "1",
+            h3 { "Keep talking" }
+            div { class: "field",
+                for g in [pushback.key()] {
+                    textarea {
+                        key: "{g}",
+                        placeholder: "Give the agent more instructions — it will plan (or implement) if there's work, or explain again why not",
+                        initial_value: "{note.peek()}",
+                        oninput: move |e| {
+                            pushback.typed(&e.value());
+                            note.set(e.value());
+                        },
+                        onpaste: move |_| super::edit::attach_from_clipboard(state, card_id),
+                    }
+                }
+            }
+            div { class: "row",
+                button {
+                    class: "{send_class}",
+                    "data-submit": "1",
+                    disabled: blank,
+                    title: format!("{send_title} ({})", crate::ui::shortcuts::submit_hint()),
+                    onclick: move |_| {
+                        let text = note.read().trim().to_string();
+                        if text.is_empty() {
+                            return;
+                        }
+                        state.send(ExecutorCommand::ProceedAnyway {
+                            card_id,
+                            note: text,
+                            reconsider: true,
+                        });
+                        drafts::clear(card_id, "nothing.note", note, String::new());
+                    },
+                    "Send"
+                }
+                button {
+                    class: "btn",
+                    title: "{proceed_title}",
+                    onclick: move |_| {
+                        let text = note.read().trim().to_string();
+                        state.send(ExecutorCommand::ProceedAnyway {
+                            card_id,
+                            note: text,
+                            reconsider: false,
+                        });
+                        drafts::clear(card_id, "nothing.note", note, String::new());
+                    },
+                    "{proceed_label}"
                 }
             }
         }

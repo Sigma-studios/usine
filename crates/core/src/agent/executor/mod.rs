@@ -578,9 +578,11 @@ impl Executor {
                 self.start_run(card_id, RunMode::Plan, Transition::RejectPlan, Some(extra))
                     .await
             }
-            ExecutorCommand::ProceedAnyway { card_id, note } => {
-                self.proceed_anyway(card_id, note).await
-            }
+            ExecutorCommand::ProceedAnyway {
+                card_id,
+                note,
+                reconsider,
+            } => self.proceed_anyway(card_id, note, reconsider).await,
             ExecutorCommand::ApprovePlan { card_id } => self.approve_plan(card_id).await,
             ExecutorCommand::Answer { card_id, text } => self.answer(card_id, text).await,
             ExecutorCommand::FetchComments { card_id } => self.fetch_comments(card_id).await,
@@ -1681,21 +1683,87 @@ fn revise_extra(plan: Option<&str>, feedback: &str) -> String {
 }
 
 /// Extra prompt for overruling a "no work needed" verdict: what the earlier
-/// run concluded, and the user's reason to proceed anyway.
-pub(super) fn proceed_extra(explanation: &str, note: &str) -> String {
+/// run concluded, the earlier keep-talking rounds (which still stand), and the
+/// user's reason to proceed anyway.
+pub(super) fn proceed_extra(explanation: &str, prior_qa: &[String], note: &str) -> String {
     let note = note.trim();
     let note = if note.is_empty() {
         "(no further detail given)"
     } else {
         note
     };
+    let mut s = String::new();
+    s.push_str("An earlier run on this task concluded that no code change was needed:\n\n");
+    s.push_str(explanation.trim());
+    s.push_str("\n\n");
+    push_prior_rounds(&mut s, prior_qa);
+    s.push_str(&format!(
+        "The user reviewed that verdict and wants you to proceed anyway. Their note:\n\n{note}\n\n\
+         Do the work. Only answer with a `usine-no-work` block again if the user's notes \
+         genuinely don't change that verdict — and then say specifically why."
+    ));
+    s
+}
+
+/// The "earlier rounds" block shared by [`proceed_extra`] and
+/// [`reconsider_extra`]: every restart-log entry as one bullet (multi-line
+/// entries indented), or nothing when the log is empty.
+fn push_prior_rounds(s: &mut String, prior_qa: &[String]) {
+    let prior: Vec<&str> = prior_qa
+        .iter()
+        .map(|e| e.trim())
+        .filter(|e| !e.is_empty())
+        .collect();
+    if prior.is_empty() {
+        return;
+    }
+    s.push_str("Earlier exchanges on this task — what the user said there still stands:\n");
+    for e in prior {
+        // Indent continuation lines so a multi-line entry stays one bullet.
+        s.push_str("- ");
+        s.push_str(&e.replace('\n', "\n  "));
+        s.push('\n');
+    }
+    s.push('\n');
+}
+
+/// The restart-log entry for one round of answering a `NothingToDo` verdict:
+/// the verdict being answered (one bounded line) paired with the user's reply,
+/// so a later round sees what the agent already said about each note.
+pub(super) fn no_work_round_entry(explanation: &str, note: &str) -> String {
     format!(
-        "An earlier run on this task concluded that no code change was needed:\n\n{}\n\n\
-         The user reviewed that verdict and wants you to proceed anyway. Their note:\n\n{note}\n\n\
-         Do the work. Only answer with a `usine-no-work` block again if the user's note \
-         genuinely doesn't change that verdict — and then say specifically why.",
-        explanation.trim()
+        "Your earlier verdict (no work needed): {}\nUser's reply: {}",
+        one_line_capped(explanation, 800),
+        note.trim()
     )
+}
+
+/// The prompt extra for "keep talking" from a `NothingToDo` verdict: unlike
+/// [`proceed_extra`] it doesn't overrule the agent — it hands back the verdict,
+/// the earlier notes, and the user's new message, and asks for a fresh decision.
+pub(super) fn reconsider_extra(
+    phase: NoWorkPhase,
+    explanation: &str,
+    prior_qa: &[String],
+    message: &str,
+) -> String {
+    let mut s = String::new();
+    s.push_str("An earlier run on this task concluded that no code change was needed:\n\n");
+    s.push_str(explanation.trim());
+    s.push_str("\n\n");
+    push_prior_rounds(&mut s, prior_qa);
+    s.push_str("The user replied with more instructions:\n\n");
+    s.push_str(message.trim());
+    let act = match phase {
+        NoWorkPhase::Plan => "write the plan out in full",
+        NoWorkPhase::Implement => "implement it",
+    };
+    s.push_str(&format!(
+        "\n\nRe-evaluate the task with them. If there is now work to do, {act}. \
+         If it still needs no code change, answer with a `usine-no-work` block again, \
+         with an explanation that addresses the user's message specifically."
+    ));
+    s
 }
 
 /// One bounded line for a qa_log entry: collapse whitespace/newlines and cap
@@ -2866,6 +2934,45 @@ mod tests {
         assert!(!s.contains("previously proposed"));
         assert!(!s.contains("earlier feedback rounds"));
         assert!(s.contains("More detail please."));
+    }
+
+    #[test]
+    fn reconsider_extra_asks_for_a_fresh_decision_not_an_overrule() {
+        let prior = vec!["Also check the CLI.\nAnd the docs.".to_string()];
+        let s = reconsider_extra(
+            NoWorkPhase::Plan,
+            "Dark mode already exists in settings.",
+            &prior,
+            "It doesn't apply to the sidebar.",
+        );
+        assert!(s.contains("Dark mode already exists in settings."));
+        assert!(s.contains("It doesn't apply to the sidebar."));
+        assert!(s.contains("- Also check the CLI.\n  And the docs."));
+        assert!(s.contains("Re-evaluate"));
+        assert!(s.contains("usine-no-work"));
+        assert!(s.contains("write the plan out in full"));
+        assert!(!s.contains("Do the work"));
+        assert!(!s.contains("proceed anyway"));
+
+        let s = reconsider_extra(NoWorkPhase::Implement, "Done.", &[], "Try again.");
+        assert!(s.contains("implement it"));
+        assert!(!s.contains("write the plan"));
+        assert!(!s.contains("Earlier exchanges"));
+    }
+
+    #[test]
+    fn proceed_extra_keeps_the_earlier_keep_talking_rounds() {
+        let prior = vec![no_work_round_entry("Already\nthere.", "Also the sidebar.")];
+        let s = proceed_extra("Still there.", &prior, "");
+        assert!(s.contains("Still there."));
+        assert!(s.contains(
+            "- Your earlier verdict (no work needed): Already there.\n  User's reply: Also the sidebar."
+        ));
+        assert!(s.contains("(no further detail given)"));
+        assert!(s.contains("Do the work"));
+
+        let s = proceed_extra("Still there.", &[], "Go.");
+        assert!(!s.contains("Earlier exchanges"));
     }
 
     #[test]
