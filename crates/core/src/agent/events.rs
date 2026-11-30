@@ -1143,7 +1143,14 @@ pub enum ExecutorEventKind {
     },
     /// A card's computed diff changed (`card_id` on the event). The UI replaces
     /// its per-card diff signal wholesale (computing → ready/empty/failed).
-    DiffUpdated { state: crate::diff::DiffState },
+    /// `fix_base` is the fix base sha a review's diff was computed over
+    /// (`ReviewStatus::fix_diff_base`; `None` for the PR's own diff and for
+    /// cards), so the UI can drop a result computed under a status that has
+    /// since moved on — it would be a different diff under the same id.
+    DiffUpdated {
+        state: crate::diff::DiffState,
+        fix_base: Option<String>,
+    },
     /// The card's merge was refused because its PR conflicts with `base`
     /// (`card_id` on the event). The card is left in `ReadyToMerge`; the UI asks
     /// whether an agent should resolve the conflicts (`ResolveConflicts`).
@@ -1371,10 +1378,14 @@ impl ExecutorEvent {
             kind: ExecutorEventKind::PreviewUpdated { status, urls },
         }
     }
-    pub fn diff_updated(card_id: Uuid, state: crate::diff::DiffState) -> Self {
+    pub fn diff_updated(
+        card_id: Uuid,
+        state: crate::diff::DiffState,
+        fix_base: Option<String>,
+    ) -> Self {
         ExecutorEvent {
             card_id,
-            kind: ExecutorEventKind::DiffUpdated { state },
+            kind: ExecutorEventKind::DiffUpdated { state, fix_base },
         }
     }
     pub fn billing_updated(billing: ClaudeBilling) -> Self {

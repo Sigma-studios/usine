@@ -134,6 +134,7 @@ pub(super) fn spawn_capture_reader<S: AsyncRead + Unpin + Send + 'static>(
     tokio::spawn(async move {
         let mut lines = BufReader::new(stream).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            let line = strip_terminal_escapes(&line);
             lock(&tail).push(line.clone());
             let _ = evt_tx.unbounded_send(ExecutorEvent::transcript(card_id, now_millis(), line));
         }

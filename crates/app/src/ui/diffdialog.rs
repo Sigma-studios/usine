@@ -10,10 +10,12 @@
 //! the scannable index into it.
 //!
 //! Like the confirm/menu hosts, it renders once at the app root from a global
-//! signal holding what to show. It recomputes the diff on every open — the
-//! cached entry is keyed by entity id alone, and the same id can mean two
-//! different diffs (a PR, then the fix committed on top of it) — and offers a
-//! manual recompute for after a revision.
+//! signal holding what to show. On open it shows the cached diff straight away
+//! and refreshes it in the background — the header's ↻ spins meanwhile and the
+//! result swaps in place, keeping scroll and per-file state. The same id can
+//! mean two different diffs (a PR, then the fix committed on top of it); the
+//! app state drops the cached entry when it switches, so a stale one is never
+//! shown under the wrong heading. ↻ also recomputes by hand after a revision.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -68,7 +70,7 @@ struct DiffRequest {
     /// — isn't known until then.
     scroll_to_path: Option<String>,
     /// Fresh per open. The host computes once per token, which is what makes an
-    /// open recompute rather than re-show whatever the cache holds.
+    /// open refresh the cache rather than only re-show it.
     token: Uuid,
 }
 
@@ -117,6 +119,17 @@ pub(crate) fn open_review_diff_at(review_id: Uuid, comment_index: usize) {
     });
 }
 
+/// The command that recomputes the open dialog's diff, when it is showing `id`.
+/// Read without subscribing: it is called from the event loop, not a component.
+pub(crate) fn recompute_if_showing(id: Uuid) -> Option<ExecutorCommand> {
+    DIFF_DIALOG
+        .peek()
+        .as_ref()
+        .map(|req| req.target)
+        .filter(|target| target.id() == id)
+        .map(DiffTarget::compute)
+}
+
 fn dismiss() {
     *DIFF_DIALOG.write() = None;
 }
@@ -130,11 +143,13 @@ pub(crate) fn dismiss_dialog() {
 #[component]
 pub fn DiffDialogHost() -> Element {
     let state = use_context::<AppState>();
-    // Compute the diff once per open. Not "when nothing is cached": the cache is
-    // keyed by entity id, so a review that has since moved to the fix gate would
-    // otherwise re-show the PR diff computed while validating it — under a hint
-    // announcing the fix. The token makes the effect fire exactly once per open,
-    // so a `Computing` landing in the map can't re-trigger it.
+    // Refresh the diff once per open: the cached one shows immediately, and the
+    // recompute replaces it in place (a `Computing` doesn't evict a `Ready`
+    // entry — see `classify_diff_update`), so the branch's latest commits or a
+    // contributor's push show up without the dialog ever going blank. The cache
+    // can't show the wrong diff: a review moving into or out of the fix gate
+    // drops its entry (`diff_base_changed`). The token makes the effect fire
+    // exactly once per open, so an event landing in the map can't re-trigger it.
     let mut computed = use_signal(|| None::<Uuid>);
     use_effect(move || {
         if let Some(req) = DIFF_DIALOG.read().as_ref() {
@@ -151,6 +166,7 @@ pub fn DiffDialogHost() -> Element {
     let target = req.target;
     let id = target.id();
     let diff = state.diff(id);
+    let refreshing = state.diff_refreshing(id);
 
     // The drafted comments to overlay, when this is a review awaiting validation.
     let review = match target {
@@ -285,12 +301,24 @@ pub fn DiffDialogHost() -> Element {
                         }
                     }
                     div { class: "modal-header-actions",
-                        button {
-                            class: "btn icon",
-                            title: "Recompute the diff",
-                            "aria-label": "Recompute the diff",
-                            onclick: move |_| state.send(target.compute()),
-                            "↻"
+                        // Still clickable while it spins: if the refresh never
+                        // settles, this is the way out short of reopening.
+                        if refreshing {
+                            button {
+                                class: "btn icon",
+                                title: "Refreshing the diff… (click to restart)",
+                                "aria-label": "Refreshing the diff",
+                                onclick: move |_| state.send(target.compute()),
+                                span { class: "spinner" }
+                            }
+                        } else {
+                            button {
+                                class: "btn icon",
+                                title: "Recompute the diff",
+                                "aria-label": "Recompute the diff",
+                                onclick: move |_| state.send(target.compute()),
+                                "↻"
+                            }
                         }
                         button {
                             class: "btn icon",
@@ -358,11 +386,13 @@ fn DiffView(
     scroll_to_path: Option<String>,
     roots: OpenRoots,
 ) -> Element {
-    // Indices of files the user has collapsed (expanded by default).
-    let mut collapsed = use_signal(HashSet::<usize>::new);
-    // Indices of markdown files showing the rendered preview instead of hunks
+    // Paths of files the user has collapsed (expanded by default). Keyed by
+    // path, not index: a background refresh can add or drop files, and the
+    // state must stay on the file it was set on.
+    let mut collapsed = use_signal(HashSet::<String>::new);
+    // Paths of markdown files showing the rendered preview instead of hunks
     // (every file starts on the diff).
-    let mut previewing = use_signal(HashSet::<usize>::new);
+    let mut previewing = use_signal(HashSet::<String>::new);
     // Case-insensitive substring filter over the left file list.
     let mut query = use_signal(String::new);
     let mut pushback = use_push_back(query.read().clone());
@@ -371,14 +401,16 @@ fn DiffView(
     let drafts_ref = drafts.as_deref().unwrap_or(&[]);
     let anchors = anchor_drafts(&files, drafts_ref);
 
-    // Scroll to the requested comment once the diff is on screen. Runs after
-    // mount; the anchor exists only if the comment could be placed.
+    // Scroll to the requested comment once the diff is on screen. Runs once,
+    // after mount: `data` is only peeked, so a background refresh landing later
+    // doesn't yank the view back to the anchor after the user scrolled away.
+    // The anchor exists only if the comment could be placed.
     use_effect(move || {
         // A path target resolves here, where the file list exists: the anchor is
         // keyed by index, and a path the diff doesn't cover simply doesn't scroll.
         let anchor = scroll_to.clone().or_else(|| {
             let want = scroll_to_path.clone()?;
-            let files = data.read();
+            let files = data.peek();
             files
                 .files
                 .iter()
@@ -453,13 +485,14 @@ fn DiffView(
                             // How many drafted comments landed in this file, so the
                             // list doubles as a map of where the review has notes.
                             let n = anchors.per_file.get(&fi).copied().unwrap_or(0);
+                            let nav_path = file_path(file);
                             rsx! {
                                 button {
                                     key: "nav{fi}",
                                     class: "diff-fileitem",
                                     title: "{file_path(file)}",
                                     onclick: move |_| {
-                                        collapsed.write().remove(&fi);
+                                        collapsed.write().remove(&nav_path);
                                         dioxus::document::eval(&format!(
                                             "document.getElementById('difffile-{fi}')?.scrollIntoView({{behavior:'smooth',block:'start'}});"
                                         ));
@@ -499,9 +532,11 @@ fn DiffView(
                 div { class: "diff",
                     for (fi, file) in files.files.iter().enumerate() {
                         {
-                            let is_collapsed = collapsed.read().contains(&fi);
+                            let path = file_path(file);
+                            let is_collapsed = collapsed.read().contains(&path);
                             let has_preview = file.preview.is_some();
-                            let is_previewing = has_preview && previewing.read().contains(&fi);
+                            let is_previewing = has_preview && previewing.read().contains(&path);
+                            let (collapse_path, preview_path) = (path.clone(), path.clone());
                             // Resolved on click: render does no filesystem probing.
                             let can_open = can_open(file, &roots);
                             let open_roots = roots.clone();
@@ -519,7 +554,7 @@ fn DiffView(
                                         class: "diff-file-head",
                                         onclick: move |_| {
                                             let mut c = collapsed.write();
-                                            if !c.insert(fi) { c.remove(&fi); }
+                                            if !c.remove(&collapse_path) { c.insert(collapse_path.clone()); }
                                         },
                                         span { class: "diff-status {status_class(file.status)}", "{status_glyph(file.status)}" }
                                         span { class: "diff-file-path", "{file_path(file)}" }
@@ -535,9 +570,9 @@ fn DiffView(
                                                 onclick: move |e| {
                                                     // The header itself toggles collapse.
                                                     e.stop_propagation();
-                                                    collapsed.write().remove(&fi);
+                                                    collapsed.write().remove(&preview_path);
                                                     let mut p = previewing.write();
-                                                    if !p.insert(fi) { p.remove(&fi); }
+                                                    if !p.remove(&preview_path) { p.insert(preview_path.clone()); }
                                                 },
                                                 if is_previewing { "Diff" } else { "Preview" }
                                             }

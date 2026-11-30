@@ -1387,6 +1387,17 @@ impl ReviewStatus {
         }
     }
 
+    /// The PR head a fix's diff is taken over: [`Self::fix_gate`]'s base sha, once
+    /// one has been recorded (a fix run still queued has none yet). While this is
+    /// `Some`, the review's diff shows the fix commits alone rather than the PR —
+    /// the executor computes it this way and the app drops a cached diff when it
+    /// changes, so the two never disagree about which diff an id means.
+    pub fn fix_diff_base(&self) -> Option<&str> {
+        self.fix_gate()
+            .map(|(_, sha)| sha)
+            .filter(|sha| !sha.is_empty())
+    }
+
     /// Whether a fix is committed and waiting at the gate (as opposed to a fix
     /// run still in flight, or one that faulted before committing). A fault
     /// *after* the gate — a rejected push — still counts.

@@ -122,10 +122,16 @@ pub struct AppState {
     /// via `PreviewUpdated` events. In-memory only — previews don't survive a
     /// restart (their processes don't either), so this starts empty each run.
     pub previews: Signal<HashMap<Uuid, (PreviewStatus, Vec<PreviewUrl>)>>,
-    /// Per-card computed diff (the card's committed contribution), requested on
-    /// demand via `ComputeDiff` and replaced wholesale via `DiffUpdated` events.
-    /// In-memory only — recomputed each time the user opens the diff.
+    /// Per-card (and per-review) computed diff, requested on demand via
+    /// `ComputeDiff` / `ComputeReviewDiff` and updated via `DiffUpdated` events.
+    /// A recompute's `Computing` doesn't replace a `Ready` entry — the cached
+    /// diff stays readable and [`Self::diff_refreshing`] flags the recompute —
+    /// see [`classify_diff_update`]. A review's entry is dropped when its fix
+    /// diff base changes, since the id then names a different diff. In-memory
+    /// only — refreshed each time the user opens the diff.
     pub diffs: Signal<HashMap<Uuid, DiffState>>,
+    /// Ids whose `Ready` diff is on screen while a recompute is in flight.
+    pub diff_refreshing: Signal<HashSet<Uuid>>,
     /// Cards with a lifecycle-advancing command in flight, kept in sync via
     /// `CardBusy` events. Those commands do their git/forge work before
     /// transitioning, so the card's own state can't show that anything is
@@ -324,6 +330,7 @@ impl AppState {
             handoffs: Signal::new(handoffs),
             previews: Signal::new(HashMap::new()),
             diffs: Signal::new(HashMap::new()),
+            diff_refreshing: Signal::new(HashSet::new()),
             busy: Signal::new(HashSet::new()),
             run_queue: Signal::new(Vec::new()),
             usage: Signal::new(UsageSnapshot::default()),
@@ -598,6 +605,24 @@ impl AppState {
                 for id in dropped {
                     crate::ui::drafts::forget_owner(id);
                 }
+                let rebased: Vec<Uuid> = rt
+                    .read()
+                    .get(&project_id)
+                    .map(|old| {
+                        tasks
+                            .iter()
+                            .filter(|n| {
+                                old.iter()
+                                    .find(|o| o.id == n.id)
+                                    .is_some_and(|o| diff_base_changed(&o.status, &n.status))
+                            })
+                            .map(|n| n.id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for id in rebased {
+                    self.forget_diff(id);
+                }
                 rt.write().insert(project_id, tasks);
                 // A rescan or a dismissal can drop the task the panel is showing.
                 // Copy the id out first: an `if let` scrutinee keeps the read
@@ -612,6 +637,12 @@ impl AppState {
             }
             ExecutorEventKind::ReviewTaskUpdated(task) => {
                 let task = *task;
+                let rebased = self
+                    .review_task(task.id)
+                    .is_some_and(|old| diff_base_changed(&old.status, &task.status));
+                if rebased {
+                    self.forget_diff(task.id);
+                }
                 let mut rt = self.review_tasks;
                 let mut map = rt.write();
                 let list = map.entry(task.project_id).or_default();
@@ -678,9 +709,39 @@ impl AppState {
                 let mut previews = self.previews;
                 previews.write().insert(evt.card_id, (status, urls));
             }
-            ExecutorEventKind::DiffUpdated { state } => {
+            ExecutorEventKind::DiffUpdated { state, fix_base } => {
+                let id = evt.card_id;
+                // A compute that started before the review entered or left the
+                // fix gate describes the other diff: caching it would put the
+                // PR's diff under the fix's title (or the reverse). The forget
+                // that came with the status change already asked for the right
+                // one.
+                let task = self.review_task(id);
+                if diff_result_is_stale(task.as_ref().map(|t| &t.status), fix_base.as_deref()) {
+                    return;
+                }
                 let mut diffs = self.diffs;
-                diffs.write().insert(evt.card_id, state);
+                let mut refreshing = self.diff_refreshing;
+                // Writes are skipped when nothing changes, so a refresh that
+                // finds the same diff doesn't redraw the dialog.
+                // Bound first: the scrutinee's read guard would otherwise live
+                // through the arms, which write the same signal.
+                let update = classify_diff_update(diffs.peek().get(&id), &state);
+                match update {
+                    DiffUpdate::Refreshing => {
+                        if !refreshing.peek().contains(&id) {
+                            refreshing.write().insert(id);
+                        }
+                    }
+                    DiffUpdate::Settled { replace } => {
+                        if replace {
+                            diffs.write().insert(id, state);
+                        }
+                        if refreshing.peek().contains(&id) {
+                            refreshing.write().remove(&id);
+                        }
+                    }
+                }
             }
             // The merge was refused because the PR conflicts with its base. The
             // card is still `ReadyToMerge`, so this is an offer, not an error:
@@ -1057,6 +1118,30 @@ impl AppState {
     /// session. `None` means the user hasn't opened the diff yet.
     pub fn diff(&self, card_id: Uuid) -> Option<DiffState> {
         self.diffs.read().get(&card_id).cloned()
+    }
+
+    /// Whether a recompute is in flight behind the `Ready` diff on screen.
+    pub fn diff_refreshing(&self, id: Uuid) -> bool {
+        self.diff_refreshing.read().contains(&id)
+    }
+
+    /// Drop a cached diff (and its refresh flag) that no longer describes what
+    /// its id names, so the next open shows "Computing…" instead of it. When the
+    /// dialog is showing that id right now (a Push or Discard from its own fix
+    /// bar, a queued fix recording its base), ask for the new diff straight
+    /// away — nothing else would, and the dialog would sit on "Computing…".
+    fn forget_diff(&self, id: Uuid) {
+        let mut diffs = self.diffs;
+        if diffs.peek().contains_key(&id) {
+            diffs.write().remove(&id);
+        }
+        let mut refreshing = self.diff_refreshing;
+        if refreshing.peek().contains(&id) {
+            refreshing.write().remove(&id);
+        }
+        if let Some(cmd) = crate::ui::recompute_diff_if_showing(id) {
+            self.send(cmd);
+        }
     }
 
     // --- PR review workflow -------------------------------------------------
@@ -1958,6 +2043,166 @@ mod active_work_tests {
             active_titles(items, &busy_set, &queued_set),
             ["running", "busy", "queued", "both"]
         );
+    }
+}
+
+/// What a `DiffUpdated` event does to the cached entry.
+#[derive(Debug, PartialEq, Eq)]
+enum DiffUpdate {
+    /// A recompute started over a `Ready` diff: keep showing it, flag the refresh.
+    Refreshing,
+    /// A settled state (or a first `Computing`): clear the refresh flag, and
+    /// store `incoming` when it differs from what is cached.
+    Settled { replace: bool },
+}
+
+fn classify_diff_update(current: Option<&DiffState>, incoming: &DiffState) -> DiffUpdate {
+    match (current, incoming) {
+        (Some(DiffState::Ready(_)), DiffState::Computing) => DiffUpdate::Refreshing,
+        (current, incoming) => DiffUpdate::Settled {
+            replace: current != Some(incoming),
+        },
+    }
+}
+
+/// Whether a review's status change makes its cached diff describe something
+/// else: entering, leaving, or rebasing a fix switches the diff between the PR
+/// and the fix commits (see `ReviewStatus::fix_diff_base`).
+fn diff_base_changed(old: &ReviewStatus, new: &ReviewStatus) -> bool {
+    old.fix_diff_base() != new.fix_diff_base()
+}
+
+/// Whether a `DiffUpdated` was computed for a fix base the review no longer
+/// has (`status` is `None` for a card, whose diffs are never tagged).
+fn diff_result_is_stale(status: Option<&ReviewStatus>, fix_base: Option<&str>) -> bool {
+    status.is_some_and(|s| s.fix_diff_base() != fix_base)
+}
+
+#[cfg(test)]
+mod diff_cache_tests {
+    use super::*;
+    use usine_core::{DiffData, DiffFile, FileStatus};
+
+    fn ready(path: &str) -> DiffState {
+        DiffState::Ready(DiffData {
+            files: vec![DiffFile {
+                old_path: None,
+                new_path: Some(path.into()),
+                status: FileStatus::Added,
+                binary: false,
+                highlighted: false,
+                added: 1,
+                removed: 0,
+                hunks: vec![],
+                preview: None,
+                blob: None,
+            }],
+        })
+    }
+
+    /// Replays a sequence of `DiffUpdated` states the way the event handler
+    /// does, returning the cached entry and whether a refresh is flagged.
+    fn replay(states: Vec<DiffState>) -> (Option<DiffState>, bool) {
+        let mut cached: Option<DiffState> = None;
+        let mut refreshing = false;
+        for state in states {
+            match classify_diff_update(cached.as_ref(), &state) {
+                DiffUpdate::Refreshing => refreshing = true,
+                DiffUpdate::Settled { replace } => {
+                    if replace {
+                        cached = Some(state);
+                    }
+                    refreshing = false;
+                }
+            }
+        }
+        (cached, refreshing)
+    }
+
+    #[test]
+    fn computing_keeps_a_ready_diff_and_flags_the_refresh() {
+        let (cached, refreshing) = replay(vec![ready("a"), DiffState::Computing]);
+        assert_eq!(cached, Some(ready("a")));
+        assert!(refreshing);
+    }
+
+    #[test]
+    fn a_fresh_result_replaces_the_cached_one_and_clears_the_flag() {
+        let (cached, refreshing) = replay(vec![ready("a"), DiffState::Computing, ready("b")]);
+        assert_eq!(cached, Some(ready("b")));
+        assert!(!refreshing);
+    }
+
+    #[test]
+    fn an_identical_result_is_not_rewritten() {
+        assert_eq!(
+            classify_diff_update(Some(&ready("a")), &ready("a")),
+            DiffUpdate::Settled { replace: false }
+        );
+    }
+
+    #[test]
+    fn failed_or_empty_after_a_refresh_replaces_the_cached_diff() {
+        for end in [DiffState::Failed("boom".into()), DiffState::Empty] {
+            let (cached, refreshing) = replay(vec![ready("a"), DiffState::Computing, end.clone()]);
+            assert_eq!(cached, Some(end));
+            assert!(!refreshing);
+        }
+    }
+
+    #[test]
+    fn computing_with_nothing_cached_shows_computing() {
+        let (cached, refreshing) = replay(vec![DiffState::Computing]);
+        assert_eq!(cached, Some(DiffState::Computing));
+        assert!(!refreshing);
+    }
+
+    #[test]
+    fn a_result_computed_under_another_fix_base_is_stale() {
+        let fixing = ReviewStatus::Fixing {
+            comments: vec![],
+            base_sha: "abc".into(),
+            note: String::new(),
+        };
+        // A PR-diff compute still in flight when the fix recorded its base.
+        assert!(diff_result_is_stale(Some(&fixing), None));
+        assert!(!diff_result_is_stale(Some(&fixing), Some("abc")));
+        // A fix-diff compute landing after Discard put the review back.
+        assert!(diff_result_is_stale(
+            Some(&ReviewStatus::Reviewed),
+            Some("abc")
+        ));
+        assert!(!diff_result_is_stale(Some(&ReviewStatus::Reviewed), None));
+        // Cards aren't review tasks: never filtered.
+        assert!(!diff_result_is_stale(None, None));
+    }
+
+    #[test]
+    fn entering_the_fix_gate_with_a_base_invalidates_the_diff() {
+        let fixing = |sha: &str| ReviewStatus::Fixing {
+            comments: vec![],
+            base_sha: sha.into(),
+            note: String::new(),
+        };
+        // Published → fix queued (no sha yet): still the PR's diff.
+        assert!(!diff_base_changed(&ReviewStatus::Reviewed, &fixing("")));
+        // Fix launched: the id now names the fix diff.
+        assert!(diff_base_changed(&fixing(""), &fixing("abc")));
+        assert!(diff_base_changed(&ReviewStatus::Reviewed, &fixing("abc")));
+        // Fixing → FixReady over the same base: same diff, only refreshed.
+        let ready_gate = ReviewStatus::FixReady {
+            comments: vec![],
+            base_sha: "abc".into(),
+            summary: String::new(),
+        };
+        assert!(!diff_base_changed(&fixing("abc"), &ready_gate));
+        // A fault keeps the gate (and its diff); discarding leaves it.
+        let failed = ReviewStatus::Failed {
+            previous: Box::new(ready_gate.clone()),
+            message: "push rejected".into(),
+        };
+        assert!(!diff_base_changed(&ready_gate, &failed));
+        assert!(diff_base_changed(&failed, &ReviewStatus::Reviewed));
     }
 }
 

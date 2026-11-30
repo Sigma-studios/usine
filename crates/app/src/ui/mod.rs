@@ -30,6 +30,7 @@ pub use board::BoardArea;
 pub use cardmenu::CardMenuHost;
 pub use confirm::ConfirmHost;
 pub use detail::DetailArea;
+pub(crate) use diffdialog::recompute_if_showing as recompute_diff_if_showing;
 pub use diffdialog::DiffDialogHost;
 pub use newcard::NewCardHost;
 pub use resize::{Panel, PanelResizeHost, PanelResizer};

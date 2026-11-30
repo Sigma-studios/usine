@@ -177,7 +177,7 @@ async fn a_refused_fetch_falls_back_to_the_local_branch() {
     // The fetch is refused, but `usine-review/552` is sitting right there: the
     // diff must come back Ready with the PR's file, not Failed.
     let data = wait_for(&mut rx, |e| match &e.kind {
-        ExecutorEventKind::DiffUpdated { state } if e.card_id == review_id => match state {
+        ExecutorEventKind::DiffUpdated { state, .. } if e.card_id == review_id => match state {
             DiffState::Ready(data) => Some(data.clone()),
             DiffState::Failed(msg) => panic!("diff failed instead of falling back: {msg}"),
             _ => None,
@@ -213,7 +213,7 @@ async fn a_refused_fetch_with_no_local_branch_surfaces_the_fetch_error() {
     handle.send(ExecutorCommand::ComputeReviewDiff { review_id });
 
     let msg = wait_for(&mut rx, |e| match &e.kind {
-        ExecutorEventKind::DiffUpdated { state } if e.card_id == review_id => match state {
+        ExecutorEventKind::DiffUpdated { state, .. } if e.card_id == review_id => match state {
             DiffState::Failed(msg) => Some(msg.clone()),
             DiffState::Ready(_) | DiffState::Empty => {
                 panic!("a diff with no local branch cannot succeed")

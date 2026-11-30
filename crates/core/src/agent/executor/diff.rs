@@ -15,26 +15,25 @@ impl Executor {
     pub(super) async fn compute_diff(&self, card_id: Uuid) -> Result<()> {
         let card = self.store.get_card(card_id)?;
         let Some(branch) = card.branch.clone() else {
-            self.emit_diff(card_id, DiffState::Empty);
+            self.emit_diff(card_id, DiffState::Empty, None);
             return Ok(());
         };
         let project = self.store.get_project(card.project_id)?;
         let repo = project.path.clone();
         let base = project.config.effective_base_branch().to_string();
 
-        self.emit_diff(card_id, DiffState::Computing);
+        self.emit_diff(card_id, DiffState::Computing, None);
 
         let computed =
-            tokio::task::spawn_blocking(move || compute_card_diff(&repo, &base, &branch))
-                .await
-                .map_err(|e| CoreError::other(format!("diff task panicked: {e}")))?;
+            tokio::task::spawn_blocking(move || compute_card_diff(&repo, &base, &branch)).await;
 
         let state = match computed {
-            Ok(data) if data.files.is_empty() => DiffState::Empty,
-            Ok(data) => DiffState::Ready(data),
-            Err(e) => DiffState::Failed(e.to_string()),
+            Ok(Ok(data)) if data.files.is_empty() => DiffState::Empty,
+            Ok(Ok(data)) => DiffState::Ready(data),
+            Ok(Err(e)) => DiffState::Failed(e.to_string()),
+            Err(e) => panicked(e),
         };
-        self.emit_diff(card_id, state);
+        self.emit_diff(card_id, state, None);
         // Return Ok even on failure: the reason is surfaced in-panel via
         // `DiffState::Failed`, so we don't also raise the dispatcher's error toast.
         Ok(())
@@ -66,8 +65,11 @@ impl Executor {
         let project = self.store.get_project(task.project_id)?;
         let branch = task.local_branch();
         let base = task.diff_base(project.config.effective_base_branch());
+        // Every event is tagged with the status this compute read, so the UI can
+        // drop a result that lands after the review entered or left the fix gate.
+        let fix_base = task.status.fix_diff_base().map(str::to_string);
 
-        self.emit_diff(review_id, DiffState::Computing);
+        self.emit_diff(review_id, DiffState::Computing, fix_base.clone());
 
         // A PR whose review we published and are now fixing ourselves: the
         // question at the gate is "what did the agent change?", not "what does
@@ -75,19 +77,19 @@ impl Executor {
         // based on. No fetch — the branch is checked out (git would refuse) and
         // its commits are ours, not the author's. A fix run still queued has no
         // base sha yet, and falls through to the PR's own diff.
-        if let Some((_, base_sha)) = fix_diff_base(&task.status) {
+        if let Some(base_sha) = fix_base.clone() {
             let repo = project.path.clone();
-            let (base_sha, branch) = (base_sha.to_string(), branch.clone());
+            let branch = branch.clone();
             let computed =
                 tokio::task::spawn_blocking(move || compute_branch_diff(&repo, &base_sha, &branch))
-                    .await
-                    .map_err(|e| CoreError::other(format!("diff task panicked: {e}")))?;
+                    .await;
             let state = match computed {
-                Ok(data) if data.files.is_empty() => DiffState::Empty,
-                Ok(data) => DiffState::Ready(data),
-                Err(e) => DiffState::Failed(e.to_string()),
+                Ok(Ok(data)) if data.files.is_empty() => DiffState::Empty,
+                Ok(Ok(data)) => DiffState::Ready(data),
+                Ok(Err(e)) => DiffState::Failed(e.to_string()),
+                Err(e) => panicked(e),
             };
-            self.emit_diff(review_id, state);
+            self.emit_diff(review_id, state, fix_base);
             return Ok(());
         }
 
@@ -119,34 +121,35 @@ impl Executor {
             let base = remote_tracking_base(&repo, &base);
             compute_branch_diff(&repo, &base, &branch)
         })
-        .await
-        .map_err(|e| CoreError::other(format!("diff task panicked: {e}")))?;
+        .await;
 
         let state = match computed {
-            Ok(data) if data.files.is_empty() => DiffState::Empty,
-            Ok(data) => DiffState::Ready(data),
+            Ok(Ok(data)) if data.files.is_empty() => DiffState::Empty,
+            Ok(Ok(data)) => DiffState::Ready(data),
             // A failed walk after a failed fetch means the branch never made it
             // locally — the fetch error is the root cause worth showing.
-            Err(_) if fetch_err.is_some() => DiffState::Failed(format!(
+            Ok(Err(_)) if fetch_err.is_some() => DiffState::Failed(format!(
                 "couldn't fetch PR #{}: {}",
                 task.pr_number,
                 fetch_err.unwrap()
             )),
-            Err(e) => DiffState::Failed(e.to_string()),
+            Ok(Err(e)) => DiffState::Failed(e.to_string()),
+            Err(e) => panicked(e),
         };
-        self.emit_diff(review_id, state);
+        self.emit_diff(review_id, state, fix_base);
         Ok(())
     }
 
-    fn emit_diff(&self, card_id: Uuid, state: DiffState) {
+    fn emit_diff(&self, card_id: Uuid, state: DiffState, fix_base: Option<String>) {
         let _ = self
             .evt_tx
-            .unbounded_send(ExecutorEvent::diff_updated(card_id, state));
+            .unbounded_send(ExecutorEvent::diff_updated(card_id, state, fix_base));
     }
 }
 
-/// The base sha of a task whose fix is running or waiting at the gate, once one
-/// has been recorded (a run still queued has none yet).
-fn fix_diff_base(status: &crate::ReviewStatus) -> Option<(&[crate::DraftComment], &str)> {
-    status.fix_gate().filter(|(_, sha)| !sha.is_empty())
+/// A diff task that panicked still settles the `Computing` emitted before it:
+/// returning an error instead would leave the dialog's refresh spinner (or its
+/// "Computing the diff…") up with nothing coming to replace it.
+fn panicked(e: tokio::task::JoinError) -> DiffState {
+    DiffState::Failed(format!("diff task panicked: {e}"))
 }
