@@ -6,6 +6,7 @@
 use super::*;
 use crate::diff::{compute_branch_diff, compute_card_diff, DiffState};
 use crate::infra::git::remote_tracking_base;
+use std::sync::Arc;
 
 impl Executor {
     /// Compute the card's committed contribution over its fork point and emit it
@@ -29,7 +30,7 @@ impl Executor {
 
         let state = match computed {
             Ok(Ok(data)) if data.files.is_empty() => DiffState::Empty,
-            Ok(Ok(data)) => DiffState::Ready(data),
+            Ok(Ok(data)) => DiffState::Ready(Arc::new(data)),
             Ok(Err(e)) => DiffState::Failed(e.to_string()),
             Err(e) => panicked(e),
         };
@@ -85,7 +86,7 @@ impl Executor {
                     .await;
             let state = match computed {
                 Ok(Ok(data)) if data.files.is_empty() => DiffState::Empty,
-                Ok(Ok(data)) => DiffState::Ready(data),
+                Ok(Ok(data)) => DiffState::Ready(Arc::new(data)),
                 Ok(Err(e)) => DiffState::Failed(e.to_string()),
                 Err(e) => panicked(e),
             };
@@ -125,7 +126,7 @@ impl Executor {
 
         let state = match computed {
             Ok(Ok(data)) if data.files.is_empty() => DiffState::Empty,
-            Ok(Ok(data)) => DiffState::Ready(data),
+            Ok(Ok(data)) => DiffState::Ready(Arc::new(data)),
             // A failed walk after a failed fetch means the branch never made it
             // locally — the fetch error is the root cause worth showing.
             Ok(Err(_)) if fetch_err.is_some() => DiffState::Failed(format!(

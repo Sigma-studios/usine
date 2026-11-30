@@ -6,12 +6,13 @@
 //! worktree was cleaned up. Follows the repo's "git2 for inspection" rule.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::error::{CoreError, Result};
 use crate::infra::git::{merge_base, remote_tracking_base};
 
 use super::highlight::Highlighter;
-use super::lang::{is_markdown, lang_for_path};
+use super::lang::{is_markdown, lang_for_path, Lang};
 use super::{DiffData, DiffFile, DiffHunk, DiffLine, DiffLineKind, FileStatus, Token};
 
 /// Files larger than this (either side) are shown without syntax highlighting —
@@ -50,6 +51,7 @@ pub fn compute_branch_diff(repo: &Path, base: &str, branch: &str) -> Result<Diff
 }
 
 fn diff_range(repo_path: &Path, base_hex: &str, branch: &str) -> Result<DiffData> {
+    let started = Instant::now();
     let repo = git2::Repository::open(repo_path)?;
 
     let base_tree = repo.find_commit(git2::Oid::from_str(base_hex)?)?.tree()?;
@@ -68,8 +70,10 @@ fn diff_range(repo_path: &Path, base_hex: &str, branch: &str) -> Result<DiffData
     find.renames(true).copies(true);
     diff.find_similar(Some(&mut find))?;
 
-    let hl = Highlighter::global();
     let mut files = Vec::new();
+    // Lines to highlight, collected during the walk and tokenized afterwards in
+    // parallel: syntect is ~95% of a big diff's cost, and git2 isn't `Sync`.
+    let mut jobs: Vec<HighlightJob> = Vec::new();
 
     for (idx, delta) in diff.deltas().enumerate() {
         let status = map_status(delta.status());
@@ -152,7 +156,12 @@ fn diff_range(repo_path: &Path, base_hex: &str, branch: &str) -> Result<DiffData
                 };
                 let content = String::from_utf8_lossy(dl.content());
                 let tokens = if highlighted {
-                    hl.line_tokens(lang, &content)
+                    jobs.push(HighlightJob {
+                        at: (files.len(), hunks.len(), lines.len()),
+                        lang,
+                        content: content.into_owned(),
+                    });
+                    Vec::new()
                 } else {
                     vec![plain_token(&content)]
                 };
@@ -185,7 +194,74 @@ fn diff_range(repo_path: &Path, base_hex: &str, branch: &str) -> Result<DiffData
         ));
     }
 
-    Ok(DiffData { files })
+    let walked = started.elapsed();
+    let t = Instant::now();
+    for (job, tokens) in jobs.iter().zip(highlight_all(&jobs)) {
+        let (fi, hi, li) = job.at;
+        files[fi].hunks[hi].lines[li].tokens = tokens;
+    }
+    let highlight = t.elapsed();
+
+    let data = DiffData { files };
+    let (rows, tokens) = data
+        .files
+        .iter()
+        .flat_map(|f| &f.hunks)
+        .flat_map(|h| &h.lines)
+        .fold((0usize, 0usize), |(rows, tokens), l| {
+            (rows + 1, tokens + l.tokens.len())
+        });
+    tracing::info!(
+        files = data.files.len(),
+        rows,
+        tokens,
+        walk_ms = walked.as_millis() as u64,
+        highlight_ms = highlight.as_millis() as u64,
+        "diff computed"
+    );
+    Ok(data)
+}
+
+/// One line awaiting syntax highlighting: where its tokens go
+/// (file, hunk, line index) and what to tokenize.
+struct HighlightJob {
+    at: (usize, usize, usize),
+    lang: Option<Lang>,
+    content: String,
+}
+
+/// Below this many lines, threads cost more than they save.
+const PARALLEL_MIN_LINES: usize = 256;
+
+/// Tokenize every job, in order, spread over the available cores. Each line is
+/// highlighted independently (see `highlight.rs`), so contiguous chunks split
+/// cleanly and results come back in input order.
+fn highlight_all(jobs: &[HighlightJob]) -> Vec<Vec<Token>> {
+    let hl = Highlighter::global();
+    let run = |chunk: &[HighlightJob]| -> Vec<Vec<Token>> {
+        chunk
+            .iter()
+            .map(|j| hl.line_tokens(j.lang, &j.content))
+            .collect()
+    };
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if threads < 2 || jobs.len() < PARALLEL_MIN_LINES {
+        return run(jobs);
+    }
+    let chunk = jobs.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .chunks(chunk)
+            .map(|c| scope.spawn(move || run(c)))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("highlight thread panicked"))
+            .collect()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

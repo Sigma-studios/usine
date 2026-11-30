@@ -72,9 +72,9 @@ pub use agent::usage::{
     ClaudeBilling, CreditBalance, ProviderUsage, RateLimitWindow, UsageSnapshot,
 };
 pub use diff::{
-    anchor_drafts, compute_branch_diff, compute_card_diff, fold_unanchorable, snapshot_blob,
-    DiffData, DiffFile, DiffHunk, DiffLine, DiffLineKind, DiffState, DraftAnchors, FileStatus,
-    Token,
+    anchor_drafts, compute_branch_diff, compute_card_diff, diff_palette, fold_unanchorable,
+    snapshot_blob, DiffData, DiffFile, DiffHunk, DiffLine, DiffLineKind, DiffState, DraftAnchors,
+    FileStatus, Token,
 };
 pub use domain::config::{
     AppSettings, CardConfig, CardKind, ForgeKind, PreviewPort, ProjectConfig, SessionDefaults,

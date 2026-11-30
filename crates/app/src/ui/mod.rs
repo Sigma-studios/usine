@@ -31,6 +31,8 @@ pub use board::BoardArea;
 pub use cardmenu::CardMenuHost;
 pub use confirm::ConfirmHost;
 pub use detail::DetailArea;
+#[cfg(debug_assertions)]
+pub(crate) use diffdialog::open_diff_dialog;
 pub(crate) use diffdialog::recompute_if_showing as recompute_diff_if_showing;
 pub use diffdialog::DiffDialogHost;
 pub use newcard::NewCardHost;

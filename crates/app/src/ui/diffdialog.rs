@@ -17,14 +17,17 @@
 //! app state drops the cached entry when it switches, so a stale one is never
 //! shown under the wrong heading. ↻ also recomputes by hand after a revision.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 
 use super::dropdown::{Dropdown, DropdownItem};
 use dioxus::prelude::*;
 use usine_core::{
-    anchor_drafts, DiffFile, DiffLineKind, DiffState, DraftComment, ExecutorCommand, FileStatus,
-    ReviewEvent,
+    anchor_drafts, DiffData, DiffFile, DiffLineKind, DiffState, DraftComment, ExecutorCommand,
+    FileStatus, ReviewEvent,
 };
 use uuid::Uuid;
 
@@ -379,9 +382,17 @@ pub fn DiffDialogHost() -> Element {
 /// When `drafts` is set, each comment is rendered as an inline thread under the
 /// line it annotates. Comments whose anchor isn't in the diff are surfaced at the
 /// top rather than dropped — see [`anchor_drafts`].
+///
+/// Rendering is split so an interaction only re-renders what it changes — a
+/// 10k-row diff is ~10⁵ DOM nodes, and re-diffing all of them took ~0.5 s a
+/// keystroke. The filter box lives in [`DiffFileList`], each file in a
+/// [`DiffFileBlock`], each hunk in a [`DiffHunk`]; every one of them takes the
+/// diff as a shared `Arc` (pointer-compared) plus only the little state it
+/// shows, so Dioxus skips the ones whose props didn't change. Hunks far from
+/// the viewport don't render at all until scrolled near (see [`DiffHunk`]).
 #[component]
 fn DiffView(
-    data: ReadSignal<usine_core::DiffData>,
+    data: Arc<DiffData>,
     drafts: Option<Vec<DraftComment>>,
     scroll_to: Option<String>,
     scroll_to_path: Option<String>,
@@ -390,34 +401,35 @@ fn DiffView(
     // Paths of files the user has collapsed (expanded by default). Keyed by
     // path, not index: a background refresh can add or drop files, and the
     // state must stay on the file it was set on.
-    let mut collapsed = use_signal(HashSet::<String>::new);
+    let collapsed = use_signal(HashSet::<String>::new);
     // Paths of markdown files showing the rendered preview instead of hunks
     // (every file starts on the diff).
-    let mut previewing = use_signal(HashSet::<String>::new);
-    // Case-insensitive substring filter over the left file list.
-    let mut query = use_signal(String::new);
-    let mut pushback = use_push_back(query.read().clone());
-    let files = data.read();
+    let previewing = use_signal(HashSet::<String>::new);
+    // Hunks that have rendered once, so a remount (collapse/expand, Preview →
+    // Diff) brings them straight back instead of via the placeholder.
+    use_context_provider(ShownHunks::default);
 
     let drafts_ref = drafts.as_deref().unwrap_or(&[]);
-    let anchors = anchor_drafts(&files, drafts_ref);
+    let anchors = anchor_drafts(&data, drafts_ref);
 
-    // Scroll to the requested comment once the diff is on screen. Runs once,
-    // after mount: `data` is only peeked, so a background refresh landing later
-    // doesn't yank the view back to the anchor after the user scrolled away.
-    // The anchor exists only if the comment could be placed.
+    // The file a path jump targets: resolved here, where the file list exists —
+    // the anchor is keyed by index, and a path the diff doesn't cover simply
+    // doesn't scroll. Its hunks render up front so the jump lands on content.
+    let target_file = scroll_to_path.as_ref().and_then(|want| {
+        data.files
+            .iter()
+            .position(|f| crate::ui::widgets::same_path(want, &file_path(f)))
+    });
+
+    // Scroll to the requested comment or file once the diff is on screen. Runs
+    // once, after mount: the closure keeps the first render's target, so a
+    // background refresh landing later doesn't yank the view back to the anchor
+    // after the user scrolled away. The anchor exists only if the comment could
+    // be placed.
     use_effect(move || {
-        // A path target resolves here, where the file list exists: the anchor is
-        // keyed by index, and a path the diff doesn't cover simply doesn't scroll.
-        let anchor = scroll_to.clone().or_else(|| {
-            let want = scroll_to_path.clone()?;
-            let files = data.peek();
-            files
-                .files
-                .iter()
-                .position(|f| crate::ui::widgets::same_path(&want, &file_path(f)))
-                .map(|fi| format!("difffile-{fi}"))
-        });
+        let anchor = scroll_to
+            .clone()
+            .or_else(|| target_file.map(|fi| format!("difffile-{fi}")));
         if let Some(anchor) = anchor {
             dioxus::document::eval(&format!(
                 "requestAnimationFrame(function(){{document.getElementById('{anchor}')\
@@ -426,93 +438,33 @@ fn DiffView(
         }
     });
 
-    if files.files.is_empty() {
+    if data.files.is_empty() {
         return rsx! { div { class: "hint", "No changes." } };
     }
 
-    let needle = query.read().to_lowercase();
-    // Original indices are kept: they anchor the scroll target and collapse state.
-    let matches: Vec<(usize, &DiffFile)> = files
-        .files
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| needle.is_empty() || file_path(f).to_lowercase().contains(&needle))
+    // Drafted comments grouped the way the blocks consume them: per file, then
+    // per hunk, so each block and hunk gets exactly its own slice as a prop.
+    let comment_counts: Vec<usize> = (0..data.files.len())
+        .map(|fi| anchors.per_file.get(&fi).copied().unwrap_or(0))
         .collect();
+    let mut line_comments: Vec<BTreeMap<usize, Vec<LineComment>>> =
+        vec![BTreeMap::new(); data.files.len()];
+    for (&(fi, hi, li), cis) in &anchors.by_line {
+        let at = line_comments[fi].entry(hi).or_default();
+        at.extend(cis.iter().map(|&ci| (li, ci, drafts_ref[ci].clone())));
+    }
+    for hunk in line_comments.iter_mut().flat_map(|f| f.values_mut()) {
+        hunk.sort_by_key(|&(li, ci, _)| (li, ci));
+    }
+
+    // Rows rendered eagerly from the top, so opening the dialog paints real
+    // lines rather than placeholders; counted in document order.
+    let mut budget = EAGER_ROWS;
 
     rsx! {
+        style { {HL_CSS.as_str()} }
         div { class: "diff-layout",
-            // Left: the file list. Clicking a row expands that file (if collapsed)
-            // and scrolls the diff to it.
-            div { class: "diff-filelist",
-                div { class: "diff-filelist-search",
-                    // Uncontrolled (see `ui/textfield.rs`): Escape clears the
-                    // filter from outside the field, so that clear only reaches
-                    // the DOM by remounting — which also costs the focus the
-                    // user still has, hence the re-focus below.
-                    for g in [pushback.key()] {
-                        input {
-                            key: "{g}",
-                            r#type: "text",
-                            placeholder: "Filter files…",
-                            "aria-label": "Filter files",
-                            initial_value: "{query.peek()}",
-                            oninput: move |e| {
-                                pushback.typed(&e.value());
-                                query.set(e.value());
-                            },
-                            onkeydown: move |e: KeyboardEvent| {
-                                if e.key() == Key::Escape && !query.read().is_empty() {
-                                    // Clear the filter first; a second Escape closes the dialog.
-                                    e.stop_propagation();
-                                    query.set(String::new());
-                                }
-                            },
-                            onmounted: move |e: MountedEvent| {
-                                if g > 0 {
-                                    spawn(async move {
-                                        let _ = e.data().set_focus(true).await;
-                                    });
-                                }
-                            },
-                        }
-                    }
-                }
-                div { class: "diff-filelist-items",
-                    if matches.is_empty() {
-                        div { class: "diff-filelist-empty", "No file matches “{query}”." }
-                    }
-                    for (fi, file) in matches {
-                        {
-                            // How many drafted comments landed in this file, so the
-                            // list doubles as a map of where the review has notes.
-                            let n = anchors.per_file.get(&fi).copied().unwrap_or(0);
-                            let nav_path = file_path(file);
-                            rsx! {
-                                button {
-                                    key: "nav{fi}",
-                                    class: "diff-fileitem",
-                                    title: "{file_path(file)}",
-                                    onclick: move |_| {
-                                        collapsed.write().remove(&nav_path);
-                                        dioxus::document::eval(&format!(
-                                            "document.getElementById('difffile-{fi}')?.scrollIntoView({{behavior:'smooth',block:'start'}});"
-                                        ));
-                                    },
-                                    span { class: "diff-status {status_class(file.status)}", "{status_glyph(file.status)}" }
-                                    span { class: "diff-fileitem-path", "{file_name(file)}" }
-                                    if n > 0 {
-                                        span { class: "diff-fileitem-comments", title: "{n} drafted comment(s)", "{n}" }
-                                    }
-                                    span { class: "diff-fileitem-stat",
-                                        span { class: "add", "+{file.added}" }
-                                        span { class: "del", "−{file.removed}" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            DiffFileList { data: data.clone(), comment_counts, collapsed }
             // Right: the diff, scrollable.
             div { class: "diff-main",
                 // Comments the agent anchored somewhere this diff doesn't cover
@@ -531,137 +483,390 @@ fn DiffView(
                     }
                 }
                 div { class: "diff",
-                    for (fi, file) in files.files.iter().enumerate() {
+                    for (fi, file) in data.files.iter().enumerate() {
                         {
-                            let path = file_path(file);
-                            let is_collapsed = collapsed.read().contains(&path);
-                            let has_preview = file.preview.is_some();
-                            let is_previewing = has_preview && previewing.read().contains(&path);
-                            let (collapse_path, preview_path) = (path.clone(), path.clone());
-                            // Resolved on click: render does no filesystem probing.
-                            let can_open = can_open(file, &roots);
-                            let open_roots = roots.clone();
-                            // Line comments can't sit on rendered prose: say how many
-                            // the preview is hiding.
-                            let line_comments = anchors
-                                .per_file
+                            let eager_rows = budget;
+                            let rows: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
+                            budget = budget.saturating_sub(rows);
+                            let file_comments: Vec<(usize, DraftComment)> = anchors
+                                .file_level
                                 .get(&fi)
-                                .copied()
-                                .unwrap_or(0)
-                                .saturating_sub(anchors.file_level.get(&fi).map_or(0, |v| v.len()));
+                                .into_iter()
+                                .flatten()
+                                .map(|&ci| (ci, drafts_ref[ci].clone()))
+                                .collect();
+                            let path = file_path(file);
                             rsx! {
-                                div { key: "{fi}", id: "difffile-{fi}", class: "diff-file",
-                                    div {
-                                        class: "diff-file-head",
-                                        onclick: move |_| {
-                                            let mut c = collapsed.write();
-                                            if !c.remove(&collapse_path) { c.insert(collapse_path.clone()); }
-                                        },
-                                        span { class: "diff-status {status_class(file.status)}", "{status_glyph(file.status)}" }
-                                        span { class: "diff-file-path", "{file_path(file)}" }
-                                        span { class: "diff-file-stat add", "+{file.added}" }
-                                        span { class: "diff-file-stat del", "−{file.removed}" }
-                                        if !file.highlighted && !file.binary && !is_previewing {
-                                            span { class: "diff-file-note", "no highlight" }
-                                        }
-                                        if has_preview {
-                                            button {
-                                                class: if is_previewing { "btn small diff-file-toggle active" } else { "btn small diff-file-toggle" },
-                                                title: if is_previewing { "Show the diff" } else { "Render the new version as markdown" },
-                                                onclick: move |e| {
-                                                    // The header itself toggles collapse.
-                                                    e.stop_propagation();
-                                                    collapsed.write().remove(&preview_path);
-                                                    let mut p = previewing.write();
-                                                    if !p.remove(&preview_path) { p.insert(preview_path.clone()); }
-                                                },
-                                                if is_previewing { "Diff" } else { "Preview" }
-                                            }
-                                        }
-                                        if can_open {
-                                            button {
-                                                class: "btn subtle small diff-file-open",
-                                                title: OPEN_TITLE,
-                                                "aria-label": OPEN_TITLE,
-                                                onclick: move |e| {
-                                                    e.stop_propagation();
-                                                    let source = data.read().files.get(fi).and_then(|f| open_source(f, &open_roots));
-                                                    match source {
-                                                        Some(source) => open_diff_file(source),
-                                                        None => tracing::warn!("diff file {fi}: nothing to open"),
-                                                    }
-                                                },
-                                                "↗"
-                                            }
-                                        }
-                                        span { class: "diff-collapse", if is_collapsed { "▸" } else { "▾" } }
-                                    }
-                                    if !is_collapsed {
-                                        // File-level comments (no line): they belong to
-                                        // the file as a whole, so they head its block.
-                                        for ci in anchors.file_level.get(&fi).into_iter().flatten().copied() {
-                                            InlineComment { key: "f{ci}", index: ci, comment: drafts_ref[ci].clone() }
-                                        }
-                                        if let (true, Some(text)) = (is_previewing, file.preview.clone()) {
-                                            if line_comments > 0 {
-                                                div { class: "hint diff-preview-hint",
-                                                    "{line_comments} line comment(s) — switch to Diff to see them."
-                                                }
-                                            }
-                                            div { class: "diff-preview",
-                                                ArtifactText { text, bare: true }
-                                            }
-                                        } else if file.binary {
-                                            div { class: "diff-binary", "Binary file — not shown." }
-                                        } else {
-                                            for (hi, hunk) in file.hunks.iter().enumerate() {
-                                                {
-                                                    // Reserve ~one line-height per line so off-screen
-                                                    // hunks (content-visibility) keep the scrollbar stable
-                                                    // before they've been rendered once.
-                                                    let est_px = hunk.lines.len() * 18 + 24;
-                                                    rsx! {
-                                                        div { key: "h{hi}", class: "diff-hunk",
-                                                            style: "contain-intrinsic-height: auto {est_px}px;",
-                                                            div { class: "diff-hunk-head", "{hunk.header}" }
-                                                            for (li, line) in hunk.lines.iter().enumerate() {
-                                                                {
-                                                                    let at_line = anchors.by_line.get(&(fi, hi, li));
-                                                                    rsx! {
-                                                                        div { key: "l{li}",
-                                                                            div { class: "diff-line {line_class(line.kind)}",
-                                                                                span { class: "diff-gutter", "{gutter(line.old_no)}" }
-                                                                                span { class: "diff-gutter", "{gutter(line.new_no)}" }
-                                                                                span { class: "diff-sign", "{sign(line.kind)}" }
-                                                                                span { class: "diff-code",
-                                                                                    for (ti, tok) in line.tokens.iter().enumerate() {
-                                                                                        span {
-                                                                                            key: "{ti}",
-                                                                                            style: tok.color.as_ref().map(|c| format!("color:{c}")).unwrap_or_default(),
-                                                                                            "{tok.text}"
-                                                                                        }
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                            // The review's own comments, threaded under
-                                                                            // the line they're about.
-                                                                            for ci in at_line.into_iter().flatten().copied() {
-                                                                                InlineComment { key: "c{ci}", index: ci, comment: drafts_ref[ci].clone() }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                DiffFileBlock {
+                                    key: "{fi}",
+                                    data: data.clone(),
+                                    fi,
+                                    is_collapsed: collapsed.read().contains(&path),
+                                    is_previewing: file.preview.is_some() && previewing.read().contains(&path),
+                                    collapsed,
+                                    previewing,
+                                    roots: roots.clone(),
+                                    file_comments,
+                                    line_comments: std::mem::take(&mut line_comments[fi]),
+                                    eager_rows,
+                                    is_target: target_file == Some(fi),
                                 }
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Rows rendered up front when the dialog opens (≈ a few screens). Everything
+/// past them renders as it nears the viewport.
+const EAGER_ROWS: usize = 400;
+
+/// The CSS height of one diff row and of a hunk header — `.diff`'s 12px font at
+/// `line-height: 1.5`, and the header's 2px+2px padding on top of that. A hunk
+/// not yet rendered reserves exactly this, so the scrollbar doesn't jump when
+/// it renders (barring wrapped long lines).
+const ROW_PX: usize = 18;
+const HUNK_HEAD_PX: usize = 22;
+
+/// A drafted comment on a hunk line: (line index in the hunk, comment index in
+/// the review's drafts, the comment).
+type LineComment = (usize, usize, DraftComment);
+
+/// One `.hlN { color }` rule per palette color. Runs carry a palette index
+/// instead of an inline `style`, so ~10⁵ spans share a dozen rules rather than
+/// each having its own declaration formatted in Rust and parsed in WebKit.
+static HL_CSS: LazyLock<String> = LazyLock::new(|| {
+    usine_core::diff_palette()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!(".diff-code .hl{i}{{color:{c}}}\n"))
+        .collect()
+});
+
+static HL_CLASSES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    (0..usine_core::diff_palette().len())
+        .map(|i| format!("hl{i}"))
+        .collect()
+});
+
+fn hl_class(c: u8) -> &'static str {
+    HL_CLASSES.get(c as usize).map_or("", String::as_str)
+}
+
+/// The left file list and its filter. Its own component so a keystroke in the
+/// filter re-renders the list, not the diff beside it.
+#[component]
+fn DiffFileList(
+    data: Arc<DiffData>,
+    /// Drafted comments per file, by file index.
+    comment_counts: Vec<usize>,
+    collapsed: Signal<HashSet<String>>,
+) -> Element {
+    // Case-insensitive substring filter over the left file list.
+    let mut query = use_signal(String::new);
+    let mut pushback = use_push_back(query.read().clone());
+
+    let needle = query.read().to_lowercase();
+    // Original indices are kept: they anchor the scroll target and collapse state.
+    let matches: Vec<(usize, &DiffFile)> = data
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| needle.is_empty() || file_path(f).to_lowercase().contains(&needle))
+        .collect();
+
+    rsx! {
+        // Clicking a row expands that file (if collapsed) and scrolls the diff
+        // to it.
+        div { class: "diff-filelist",
+            div { class: "diff-filelist-search",
+                // Uncontrolled (see `ui/textfield.rs`): Escape clears the
+                // filter from outside the field, so that clear only reaches
+                // the DOM by remounting — which also costs the focus the
+                // user still has, hence the re-focus below.
+                for g in [pushback.key()] {
+                    input {
+                        key: "{g}",
+                        r#type: "text",
+                        placeholder: "Filter files…",
+                        "aria-label": "Filter files",
+                        initial_value: "{query.peek()}",
+                        oninput: move |e| {
+                            pushback.typed(&e.value());
+                            query.set(e.value());
+                        },
+                        onkeydown: move |e: KeyboardEvent| {
+                            if e.key() == Key::Escape && !query.read().is_empty() {
+                                // Clear the filter first; a second Escape closes the dialog.
+                                e.stop_propagation();
+                                query.set(String::new());
+                            }
+                        },
+                        onmounted: move |e: MountedEvent| {
+                            if g > 0 {
+                                spawn(async move {
+                                    let _ = e.data().set_focus(true).await;
+                                });
+                            }
+                        },
+                    }
+                }
+            }
+            div { class: "diff-filelist-items",
+                if matches.is_empty() {
+                    div { class: "diff-filelist-empty", "No file matches “{query}”." }
+                }
+                for (fi, file) in matches {
+                    {
+                        // How many drafted comments landed in this file, so the
+                        // list doubles as a map of where the review has notes.
+                        let n = comment_counts.get(fi).copied().unwrap_or(0);
+                        let nav_path = file_path(file);
+                        rsx! {
+                            button {
+                                key: "nav{fi}",
+                                class: "diff-fileitem",
+                                title: "{file_path(file)}",
+                                onclick: move |_| {
+                                    // Only write when it changes: a write re-renders
+                                    // the whole view's prop checks for nothing.
+                                    if collapsed.peek().contains(&nav_path) {
+                                        collapsed.write().remove(&nav_path);
+                                    }
+                                    dioxus::document::eval(&format!(
+                                        "document.getElementById('difffile-{fi}')?.scrollIntoView({{behavior:'smooth',block:'start'}});"
+                                    ));
+                                },
+                                span { class: "diff-status {status_class(file.status)}", "{status_glyph(file.status)}" }
+                                span { class: "diff-fileitem-path", "{file_name(file)}" }
+                                if n > 0 {
+                                    span { class: "diff-fileitem-comments", title: "{n} drafted comment(s)", "{n}" }
+                                }
+                                span { class: "diff-fileitem-stat",
+                                    span { class: "add", "+{file.added}" }
+                                    span { class: "del", "−{file.removed}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One file of the diff: its header (collapse, preview, open), its file-level
+/// comments, and its hunks or rendered preview.
+#[component]
+fn DiffFileBlock(
+    data: Arc<DiffData>,
+    fi: usize,
+    is_collapsed: bool,
+    is_previewing: bool,
+    collapsed: Signal<HashSet<String>>,
+    previewing: Signal<HashSet<String>>,
+    roots: OpenRoots,
+    /// File-level drafted comments: (draft index, comment).
+    file_comments: Vec<(usize, DraftComment)>,
+    /// Line comments by hunk index.
+    line_comments: BTreeMap<usize, Vec<LineComment>>,
+    /// How many of [`EAGER_ROWS`] are left by this file, in document order.
+    eager_rows: usize,
+    /// The file a path jump is headed for: all its hunks render up front.
+    is_target: bool,
+) -> Element {
+    let mut collapsed = collapsed;
+    let mut previewing = previewing;
+    let file = &data.files[fi];
+    let has_preview = file.preview.is_some();
+    // Resolved on click: render does no filesystem probing.
+    let can_open = can_open(file, &roots);
+    // Line comments can't sit on rendered prose: say how many the preview is
+    // hiding.
+    let line_count: usize = line_comments.values().map(Vec::len).sum();
+
+    let mut budget = eager_rows;
+    let open_data = data.clone();
+    let path = file_path(file);
+    let (collapse_path, preview_path) = (path.clone(), path);
+
+    rsx! {
+        div { id: "difffile-{fi}", class: "diff-file",
+            div {
+                class: "diff-file-head",
+                onclick: move |_| {
+                    let mut c = collapsed.write();
+                    if !c.remove(&collapse_path) { c.insert(collapse_path.clone()); }
+                },
+                span { class: "diff-status {status_class(file.status)}", "{status_glyph(file.status)}" }
+                span { class: "diff-file-path", "{file_path(file)}" }
+                span { class: "diff-file-stat add", "+{file.added}" }
+                span { class: "diff-file-stat del", "−{file.removed}" }
+                if !file.highlighted && !file.binary && !is_previewing {
+                    span { class: "diff-file-note", "no highlight" }
+                }
+                if has_preview {
+                    button {
+                        class: if is_previewing { "btn small diff-file-toggle active" } else { "btn small diff-file-toggle" },
+                        title: if is_previewing { "Show the diff" } else { "Render the new version as markdown" },
+                        onclick: move |e| {
+                            // The header itself toggles collapse.
+                            e.stop_propagation();
+                            collapsed.write().remove(&preview_path);
+                            let mut p = previewing.write();
+                            if !p.remove(&preview_path) { p.insert(preview_path.clone()); }
+                        },
+                        if is_previewing { "Diff" } else { "Preview" }
+                    }
+                }
+                if can_open {
+                    button {
+                        class: "btn subtle small diff-file-open",
+                        title: OPEN_TITLE,
+                        "aria-label": OPEN_TITLE,
+                        onclick: move |e| {
+                            e.stop_propagation();
+                            let source = open_data.files.get(fi).and_then(|f| open_source(f, &roots));
+                            match source {
+                                Some(source) => open_diff_file(source),
+                                None => tracing::warn!("diff file {fi}: nothing to open"),
+                            }
+                        },
+                        "↗"
+                    }
+                }
+                span { class: "diff-collapse", if is_collapsed { "▸" } else { "▾" } }
+            }
+            if !is_collapsed {
+                // File-level comments (no line): they belong to the file as a
+                // whole, so they head its block.
+                for (ci, comment) in file_comments {
+                    InlineComment { key: "f{ci}", index: ci, comment }
+                }
+                if let (true, Some(text)) = (is_previewing, file.preview.clone()) {
+                    if line_count > 0 {
+                        div { class: "hint diff-preview-hint",
+                            "{line_count} line comment(s) — switch to Diff to see them."
+                        }
+                    }
+                    div { class: "diff-preview",
+                        ArtifactText { text, bare: true }
+                    }
+                } else if file.binary {
+                    div { class: "diff-binary", "Binary file — not shown." }
+                } else {
+                    for (hi, hunk) in file.hunks.iter().enumerate() {
+                        {
+                            let comments = line_comments.get(&hi).cloned().unwrap_or_default();
+                            let eager = is_target || budget > 0 || !comments.is_empty();
+                            budget = budget.saturating_sub(hunk.lines.len());
+                            rsx! {
+                                DiffHunk { key: "h{hi}", data: data.clone(), fi, hi, comments, eager }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Which hunks of the diff on screen have rendered at least once, shared by
+/// every [`DiffHunk`] of a [`DiffView`]. Not reactive: it only decides what a
+/// hunk shows when it (re)renders. Tagged with the diff it belongs to, so a
+/// recompute starts over rather than trusting stale indices.
+#[derive(Clone, Default)]
+struct ShownHunks(Rc<RefCell<(usize, HashSet<(usize, usize)>)>>);
+
+impl ShownHunks {
+    fn contains(&self, data: &Arc<DiffData>, at: (usize, usize)) -> bool {
+        let inner = self.0.borrow();
+        inner.0 == Arc::as_ptr(data) as usize && inner.1.contains(&at)
+    }
+
+    fn insert(&self, data: &Arc<DiffData>, at: (usize, usize)) {
+        let mut inner = self.0.borrow_mut();
+        let tag = Arc::as_ptr(data) as usize;
+        if inner.0 != tag {
+            *inner = (tag, HashSet::new());
+        }
+        inner.1.insert(at);
+    }
+}
+
+/// One hunk's lines, with any drafted comments threaded under theirs.
+///
+/// A hunk that isn't `eager` first renders as an empty block of its estimated
+/// height and only renders its lines once that block nears the viewport —
+/// then stays rendered, also across remounts and once `eager` turns false
+/// (see [`ShownHunks`]). Opening a 10k-row diff thus builds a few hundred rows
+/// instead of all of them, and scrolling pays per hunk as it arrives. The
+/// trigger is an invisible sentinel stretching 1200px above and below the
+/// block (`.diff-hunk-sentinel` in `style.css`) (Dioxus's `onvisible` observes against the viewport with no
+/// margin of its own), so a hunk usually renders before it scrolls in.
+#[component]
+fn DiffHunk(
+    data: Arc<DiffData>,
+    fi: usize,
+    hi: usize,
+    comments: Vec<LineComment>,
+    eager: bool,
+) -> Element {
+    let registry = use_context::<ShownHunks>();
+    let mut shown = use_signal(|| false);
+    let Some(hunk) = data.files.get(fi).and_then(|f| f.hunks.get(hi)) else {
+        return rsx! {};
+    };
+    let est_px = hunk.lines.len() * ROW_PX + HUNK_HEAD_PX;
+
+    // Latch: once rendered — eagerly or via the sentinel — it stays rendered.
+    if eager {
+        registry.insert(&data, (fi, hi));
+    }
+    if !shown() && !registry.contains(&data, (fi, hi)) {
+        let data = data.clone();
+        return rsx! {
+            div { class: "diff-hunk diff-hunk-pending", style: "height: {est_px}px;",
+                div {
+                    class: "diff-hunk-sentinel",
+                    onvisible: move |e: VisibleEvent| {
+                        if e.is_intersecting().unwrap_or(true) {
+                            registry.insert(&data, (fi, hi));
+                            shown.set(true);
+                        }
+                    },
+                }
+            }
+        };
+    }
+
+    rsx! {
+        // `contain-intrinsic-height` keeps the scrollbar stable while
+        // content-visibility skips this hunk off-screen.
+        div { class: "diff-hunk", style: "contain-intrinsic-height: auto {est_px}px;",
+            div { class: "diff-hunk-head", "{hunk.header}" }
+            for (li, line) in hunk.lines.iter().enumerate() {
+                div { class: line_class(line.kind),
+                    span { class: "diff-gutter", {gutter(line.old_no)} }
+                    span { class: "diff-gutter", {gutter(line.new_no)} }
+                    span { class: "diff-sign", {sign(line.kind)} }
+                    span { class: "diff-code",
+                        for tok in line.tokens.iter() {
+                            if let Some(c) = tok.color {
+                                span { class: hl_class(c), "{tok.text}" }
+                            } else {
+                                "{tok.text}"
+                            }
+                        }
+                    }
+                }
+                // The review's own comments, threaded under the line they're
+                // about.
+                for (_, ci, comment) in comments.iter().filter(|c| c.0 == li) {
+                    InlineComment { key: "c{ci}", index: *ci, comment: comment.clone() }
                 }
             }
         }
@@ -984,9 +1189,9 @@ fn status_class(s: FileStatus) -> &'static str {
 
 fn line_class(k: DiffLineKind) -> &'static str {
     match k {
-        DiffLineKind::Added => "add",
-        DiffLineKind::Removed => "del",
-        DiffLineKind::Context => "ctx",
+        DiffLineKind::Added => "diff-line add",
+        DiffLineKind::Removed => "diff-line del",
+        DiffLineKind::Context => "diff-line ctx",
     }
 }
 

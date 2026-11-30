@@ -11,6 +11,8 @@
 //! Eq` — matching `PreviewStatus`, they flow over the in-process event channel and
 //! are never serialized.
 
+use std::sync::Arc;
+
 mod anchor;
 mod compute;
 mod highlight;
@@ -37,13 +39,20 @@ pub enum DiffLineKind {
     Removed,
 }
 
-/// One highlighted run within a line. `color` is `#rrggbb` from the theme's
-/// foreground, or `None` for unhighlighted text (unsupported/unknown language,
-/// a binary file, or a file over the highlight size cap).
+/// One highlighted run within a line. `color` indexes [`diff_palette`] (the
+/// theme's foregrounds), or is `None` for unhighlighted text (unsupported or
+/// unknown language, a binary file, or a file over the highlight size cap).
+/// Adjacent runs never share a color — they are merged when highlighted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
     pub text: String,
-    pub color: Option<String>,
+    pub color: Option<u8>,
+}
+
+/// The theme's foreground colors as CSS `#rrggbb`, indexed by
+/// [`Token::color`]. Fixed for the life of the process.
+pub fn diff_palette() -> &'static [String] {
+    highlight::palette()
 }
 
 /// One physical line of a hunk. For a context line both `old_no` and `new_no`
@@ -99,12 +108,17 @@ pub struct DiffData {
 
 /// UI-facing lifecycle of a card's diff — mirrors `PreviewStatus`. Held in a UI
 /// signal, replaced wholesale on each `DiffUpdated` event.
+///
+/// A ready diff is shared, not owned: a 10k-row diff is megabytes of tokens,
+/// and the UI clones the state on every render that reads it. `Arc`'s
+/// `PartialEq` compares pointers first, so an unchanged diff also compares in
+/// O(1) as a component prop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffState {
     /// The diff is being computed off-thread.
     Computing,
     /// Ready to render.
-    Ready(DiffData),
+    Ready(Arc<DiffData>),
     /// No committed work over the base branch (or the card has no branch yet).
     Empty,
     /// Computation failed; carries the reason for the panel.

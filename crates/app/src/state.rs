@@ -2084,7 +2084,7 @@ mod diff_cache_tests {
     use usine_core::{DiffData, DiffFile, FileStatus};
 
     fn ready(path: &str) -> DiffState {
-        DiffState::Ready(DiffData {
+        DiffState::Ready(std::sync::Arc::new(DiffData {
             files: vec![DiffFile {
                 old_path: None,
                 new_path: Some(path.into()),
@@ -2097,7 +2097,7 @@ mod diff_cache_tests {
                 preview: None,
                 blob: None,
             }],
-        })
+        }))
     }
 
     /// Replays a sequence of `DiffUpdated` states the way the event handler

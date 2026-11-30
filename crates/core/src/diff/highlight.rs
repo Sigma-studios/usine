@@ -5,6 +5,12 @@
 //! emitted; the diff panel supplies its own line/gutter chrome (add/remove washes)
 //! via CSS.
 //!
+//! Colors are emitted as indices into [`palette`], the theme's foregrounds, not
+//! as per-run `#rrggbb` strings: a 10k-row diff carries ~70k runs, and the panel
+//! renders each colored run as a span with a shared class instead of formatting
+//! and parsing an inline style for every one. Adjacent runs that land on the
+//! same color are merged, since they render identically.
+//!
 //! v1 highlights each physical line independently (a fresh `HighlightLines` per
 //! line). This is correct within a line but loses multi-line context — a block
 //! comment or template literal spanning lines only highlights its first line —
@@ -27,14 +33,52 @@ const MAX_LINE_LEN: usize = 2_000;
 
 /// Which bundled theme's foregrounds to emit. Only foreground colors are used, so
 /// the theme's own background is irrelevant. Swappable in one place.
-const THEME: &str = "base16-ocean.dark";
+const THEME_NAME: &str = "base16-ocean.dark";
 
 pub struct Highlighter {
     syntaxes: SyntaxSet,
-    theme: Theme,
 }
 
 static HIGHLIGHTER: LazyLock<Highlighter> = LazyLock::new(Highlighter::load);
+
+/// Kept apart from the syntax set so the UI can read the palette without
+/// paying for loading every grammar.
+static THEME: LazyLock<Theme> = LazyLock::new(|| {
+    ThemeSet::load_defaults()
+        .themes
+        .remove(THEME_NAME)
+        .expect("base16-ocean.dark ships with syntect's default themes")
+});
+
+/// Every foreground the theme can produce, deduplicated, in theme order.
+/// syntect's highlighter takes a run's foreground either from the matching
+/// theme item or from the theme's default (black when unset), so this list is
+/// exhaustive.
+static PALETTE: LazyLock<Vec<Color>> = LazyLock::new(|| {
+    let theme = &*THEME;
+    let mut out: Vec<Color> = Vec::new();
+    let all = std::iter::once(theme.settings.foreground.unwrap_or(Color::BLACK))
+        .chain(theme.scopes.iter().filter_map(|i| i.style.foreground));
+    for c in all {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    assert!(out.len() <= 256, "a theme palette must fit a u8 index");
+    out
+});
+
+static PALETTE_HEX: LazyLock<Vec<String>> =
+    LazyLock::new(|| PALETTE.iter().copied().map(hex).collect());
+
+/// The theme's foregrounds as CSS `#rrggbb`, indexed by [`super::Token::color`].
+pub fn palette() -> &'static [String] {
+    &PALETTE_HEX
+}
+
+fn palette_index(c: Color) -> Option<u8> {
+    PALETTE.iter().position(|p| *p == c).map(|i| i as u8)
+}
 
 impl Highlighter {
     /// The process-wide highlighter, built on first use.
@@ -47,11 +91,7 @@ impl Highlighter {
         // a prebuilt dump for the fancy-regex backend — no asset files to ship,
         // no `onig`. The `_newlines` variant expects lines to keep their '\n'.
         let syntaxes = two_face::syntax::extra_newlines();
-        let theme = ThemeSet::load_defaults()
-            .themes
-            .remove(THEME)
-            .expect("base16-ocean.dark ships with syntect's default themes");
-        Highlighter { syntaxes, theme }
+        Highlighter { syntaxes }
     }
 
     /// Tokenize one physical diff line. `content` should keep its trailing '\n'
@@ -65,17 +105,23 @@ impl Highlighter {
         let Some(syntax) = syntax else {
             return vec![plain(content)];
         };
-        let mut h = HighlightLines::new(syntax, &self.theme);
+        let mut h = HighlightLines::new(syntax, &THEME);
         match h.highlight_line(content, &self.syntaxes) {
-            Ok(ranges) => finish(
-                ranges
-                    .into_iter()
-                    .map(|(style, text)| Token {
-                        text: text.to_string(),
-                        color: Some(hex(style.foreground)),
-                    })
-                    .collect(),
-            ),
+            Ok(ranges) => {
+                let mut tokens: Vec<Token> = Vec::with_capacity(ranges.len());
+                for (style, text) in ranges {
+                    let color = palette_index(style.foreground);
+                    match tokens.last_mut() {
+                        // Same color as the run before: one span, not two.
+                        Some(last) if last.color == color => last.text.push_str(text),
+                        _ => tokens.push(Token {
+                            text: text.to_string(),
+                            color,
+                        }),
+                    }
+                }
+                finish(tokens)
+            }
             Err(_) => vec![plain(content)],
         }
     }
@@ -153,5 +199,33 @@ mod tests {
         assert!(toks.len() > 1, "expected tokenized runs, got {toks:?}");
         assert!(toks.iter().any(|t| t.color.is_some()));
         assert!(!toks.iter().any(|t| t.text.contains('\n')));
+    }
+
+    #[test]
+    fn runs_index_the_palette_and_neighbours_differ() {
+        let line = "    let value = compute(\"alpha\", 42); // note\n";
+        let toks = Highlighter::global().line_tokens(Some(Lang::Rust), line);
+        let pal = palette();
+        assert!(toks
+            .iter()
+            .filter_map(|t| t.color)
+            .all(|c| (c as usize) < pal.len()));
+        // Merged: no two adjacent runs share a color.
+        assert!(
+            toks.windows(2).all(|w| w[0].color != w[1].color),
+            "{toks:?}"
+        );
+        // Merging loses no text.
+        let joined: String = toks.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(joined, line.trim_end());
+    }
+
+    #[test]
+    fn palette_is_deduplicated_css_hex() {
+        let pal = palette();
+        assert!(!pal.is_empty());
+        assert!(pal.iter().all(|c| c.len() == 7 && c.starts_with('#')));
+        let unique: std::collections::HashSet<_> = pal.iter().collect();
+        assert_eq!(unique.len(), pal.len());
     }
 }

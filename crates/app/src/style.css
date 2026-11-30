@@ -685,6 +685,12 @@ body.resizing .info-tip { visibility: hidden; opacity: 0; }
    the main source of the blank-while-scrolling jank). `contain-intrinsic-height`
    is set inline per hunk from its line count so the scrollbar stays stable. */
 .diff-hunk { content-visibility: auto; }
+/* A hunk not rendered yet (see `DiffHunk`): an empty block of its estimated
+   height. Its sentinel reaches 1200px past either edge, so the hunk renders
+   while still that far off-screen. No content-visibility here — its paint
+   containment would clip the sentinel and nothing would ever intersect. */
+.diff-hunk.diff-hunk-pending { content-visibility: visible; position: relative; }
+.diff-hunk-sentinel { position: absolute; left: 0; right: 0; top: -1200px; bottom: -1200px; pointer-events: none; }
 .diff-hunk-head { padding: 2px 10px; color: var(--accent); background: rgba(108, 140, 255, 0.06); white-space: pre; }
 .diff-binary { padding: 8px 10px; color: var(--muted); }
 /* A markdown file rendered as prose instead of hunks. */
@@ -803,10 +809,14 @@ body.resizing .info-tip { visibility: hidden; opacity: 0; }
    settings), so it has to outrank every other overlay — they all share the base
    z-index and the confirm host renders first, which would otherwise bury it. */
 .modal-overlay.confirm-overlay { z-index: 2400; }
+/* No blurred box-shadow: WebKitGTK composites in software here, and any
+   animation behind the overlay (a running card's spinner) re-rasterizes the
+   blur every frame — measured with the diff dialog open, a 60px shadow held
+   every frame at ~110ms and stalled the UI thread for the whole time an agent
+   was running. The border and the dimmed overlay already set the modal apart. */
 .modal {
   background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
   width: 380px; max-width: calc(100vw - 40px); padding: 20px;
-  box-shadow: 0 20px 60px var(--shadow);
 }
 .modal-title { font-size: 15px; margin-bottom: 10px; }
 
@@ -868,6 +878,11 @@ body.resizing .info-tip { visibility: hidden; opacity: 0; }
 .diff-fileitem-stat .del { color: var(--red); }
 .diff-main { flex: 1 1 auto; min-width: 0; overflow-y: auto; overflow-x: hidden; }
 .diff-main .diff { max-height: none; border: none; border-radius: 0; }
+/* `.diff-main` is the scroller here. Clip rather than scroll: a pending hunk's
+   sentinel sticks out 1200px past it, and `auto` turned that into a nested
+   scroll area of blank space below the last hunks. `clip` still lets the
+   sentinel intersect what's on screen. */
+.diff-main .diff { overflow: clip; }
 /* How many drafted comments landed in a file, so the list doubles as a map of
    where the review has notes. */
 .diff-fileitem-comments {

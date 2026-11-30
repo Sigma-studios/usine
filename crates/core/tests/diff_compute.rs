@@ -242,3 +242,52 @@ fn snapshot_blob_writes_a_read_only_named_copy() {
         );
     }
 }
+
+/// Timing probe for a real, large diff — not a correctness test. Point it at a
+/// repo and a range and run in release:
+///
+/// ```sh
+/// USINE_DIFF_BENCH_REPO=$PWD USINE_DIFF_BENCH_BASE=a523e0d^ USINE_DIFF_BENCH_BRANCH=a523e0d \
+///   cargo test --release -p usine-core --test diff_compute diff_perf -- --ignored --nocapture
+/// ```
+///
+/// The repo path must be absolute (tests run from the crate dir). `BASE` is diffed against `BRANCH` through their merge base, exactly as a card
+/// is. Prints the shape (files, rows, runs) and the best of five wall times.
+#[test]
+#[ignore = "benchmark: needs USINE_DIFF_BENCH_* and a real repo"]
+fn diff_perf() {
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+    let repo = std::path::PathBuf::from(var("USINE_DIFF_BENCH_REPO"));
+    let base = var("USINE_DIFF_BENCH_BASE");
+    let branch = var("USINE_DIFF_BENCH_BRANCH");
+    // Surfaces `diff_range`'s own walk/highlight split.
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    // The first run also pays for loading the syntax set; report it apart.
+    let t = std::time::Instant::now();
+    let diff = usine_core::compute_branch_diff(&repo, &base, &branch).expect("diff computes");
+    let cold = t.elapsed();
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..5 {
+        let t = std::time::Instant::now();
+        let _ = usine_core::compute_branch_diff(&repo, &base, &branch).unwrap();
+        best = best.min(t.elapsed());
+    }
+    let lines: Vec<_> = diff
+        .files
+        .iter()
+        .flat_map(|f| &f.hunks)
+        .flat_map(|h| &h.lines)
+        .collect();
+    let runs: usize = lines.iter().map(|l| l.tokens.len()).sum();
+    let colored: usize = lines
+        .iter()
+        .flat_map(|l| &l.tokens)
+        .filter(|t| t.color.is_some())
+        .count();
+    println!(
+        "[diff_perf] files={} rows={} runs={runs} colored={colored} runs/row={:.1} cold={cold:?} best_of_5={best:?}",
+        diff.files.len(),
+        lines.len(),
+        runs as f64 / lines.len().max(1) as f64,
+    );
+}

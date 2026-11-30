@@ -1225,6 +1225,13 @@ async fn run_session_actor(run: SessionRun) {
                     }
                     Ok(())
                 });
+                let finished = notice.is_none() && next.is_none();
+                if finished {
+                    // Logged before the session reads as finished: once it
+                    // does, a Clear can wipe the transcript, and a line
+                    // landing after that would outlive the wipe.
+                    transcript(&store, &evt_tx, id, "✔ finished".into());
+                }
                 if let Ok(s) = updated {
                     let _ = evt_tx.unbounded_send(ExecutorEvent::session_updated(s));
                 }
@@ -1274,7 +1281,6 @@ async fn run_session_actor(run: SessionRun) {
                     }
                     return;
                 }
-                transcript(&store, &evt_tx, id, "✔ finished".into());
                 settled = true;
                 break;
             }
@@ -1369,10 +1375,12 @@ fn fail_session(store: &Store, evt_tx: &UnboundedSender<ExecutorEvent>, id: Uuid
         s.unread = true;
         Ok(())
     });
+    // Before the update, as for "✔ finished": a failed session can be
+    // cleared as soon as it reads as failed.
+    transcript(store, evt_tx, id, format!("✖ {message}"));
     if let Ok(s) = updated {
         let _ = evt_tx.unbounded_send(ExecutorEvent::session_updated(s));
     }
-    transcript(store, evt_tx, id, format!("✖ {message}"));
 }
 
 #[cfg(test)]

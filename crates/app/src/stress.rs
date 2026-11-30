@@ -32,6 +32,10 @@
 //!   surviving DOM value, which is compared against the sentinel and against
 //!   the Rust-side draft signal.
 //!
+//! - `USINE_STRESS_DIFF=1` — the diff-dialog probe (see [`diff`]): opens the
+//!   diff dialog on a synthetic ~10k-row diff and times the open, a filter
+//!   keystroke, a collapse toggle, a scroll, and board churn behind it.
+//!
 //! Everything is `cfg(debug_assertions)` and inert unless the env vars are set,
 //! so it stays in the tree as a regression check. Point `USINE_DATA_DIR` at a
 //! throwaway directory when running it.
@@ -44,6 +48,8 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 use crate::ui::drafts;
+
+mod diff;
 
 /// The typed sentinel: 80 ASCII characters with no repeated adjacent character,
 /// so a surviving value can be matched against it unambiguously.
@@ -141,6 +147,10 @@ pub fn transcript_cap() -> usize {
 /// Install the harness. A no-op unless `USINE_STRESS=1`.
 pub fn use_stress(state: AppState) {
     use_future(move || async move {
+        if diff::enabled() {
+            diff::run(state).await;
+            return;
+        }
         if caret_enabled() {
             // Deliberately not under the flood: the caret race is a
             // one-keystroke ordering bug, not a throughput one.
