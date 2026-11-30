@@ -346,6 +346,8 @@ async fn clearing_wipes_and_starts_fresh() {
     assert!(s.turns.is_empty());
     assert_eq!(s.last_session, None);
     assert!(finished(&s.status));
+    // A blank session waits on nothing: it leaves the attention badges.
+    assert!(!s.needs_attention());
     assert_eq!(s.title, before.title);
     assert_eq!(s.cost, before.cost);
     assert!(store.load_transcript_entries(id).unwrap().is_empty());

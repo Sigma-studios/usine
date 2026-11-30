@@ -364,11 +364,19 @@ impl Session {
         matches!(self.status, SessionStatus::Running)
     }
 
+    /// Wiped by Clear and not restarted: an empty conversation waits on
+    /// nothing. Only a clear leaves a session without turns — a new or saved
+    /// session starts with one, and the next message adds one and runs.
+    pub fn is_cleared(&self) -> bool {
+        !self.is_running() && self.turns.is_empty()
+    }
+
     /// Whether the session counts toward the attention badges: it sits idle
     /// (not started yet, ended, failed, or asking a question) until the user archives, deletes
-    /// or blocks it. Reading it doesn't clear it; a running turn doesn't count.
+    /// or blocks it. Reading it doesn't clear it; a running turn doesn't
+    /// count, and neither does a cleared one until its next turn ends.
     pub fn needs_attention(&self) -> bool {
-        !self.archived && !self.blocked && !self.is_running()
+        !self.archived && !self.blocked && !self.is_running() && !self.is_cleared()
     }
 
     /// An attention-worthy session asking the user a question — the urgent
@@ -971,6 +979,10 @@ mod tests {
         assert_eq!(s.title, title);
         assert!(s.blocked);
         assert_eq!(s.cost, Cost::from_cents(150));
+        // A cleared session waits on nothing, even once unblocked.
+        assert!(s.is_cleared());
+        s.set_blocked(false, None);
+        assert!(!s.needs_attention());
         // Nothing left to clear.
         assert!(s.clear_context().is_err());
     }
@@ -1069,6 +1081,37 @@ mod tests {
             "Later: do the thing",
             vec![],
         )
+    }
+
+    #[test]
+    fn cleared_session_stops_counting_until_its_next_turn_ends() {
+        let mut s = Session::new(
+            Uuid::new_v4(),
+            PathBuf::from("/tmp"),
+            Provider::Claude,
+            ModelSpec::new("opus", Effort::High),
+            SessionAccess::FullAccess,
+            "Look",
+            vec![],
+        );
+        s.push_turn(SessionTurn::new(SessionTurnKind::Agent, "done"));
+        s.apply(SessionTransition::TurnDone).unwrap();
+        assert!(!s.is_cleared());
+        assert!(s.needs_attention());
+
+        s.clear_context().unwrap();
+        assert!(s.is_cleared());
+        assert!(!s.needs_attention());
+        assert!(!s.needs_answer());
+
+        s.push_turn(SessionTurn::new(SessionTurnKind::User, "fresh"));
+        s.apply(SessionTransition::StartTurn).unwrap();
+        assert!(!s.is_cleared());
+        assert!(!s.needs_attention());
+
+        s.push_turn(SessionTurn::new(SessionTurnKind::Agent, "again"));
+        s.apply(SessionTransition::TurnDone).unwrap();
+        assert!(s.needs_attention());
     }
 
     #[test]
