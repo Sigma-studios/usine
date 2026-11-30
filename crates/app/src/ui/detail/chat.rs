@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 use usine_core::{CardState, DesignSub, ExchangeKind, ExecutorCommand, PrReviewSub, ReviewSub};
 use uuid::Uuid;
 
-use super::edit::{attach_from_clipboard, AttachButton, AttachmentChips};
+use super::edit::{attach_from_clipboard, paste_pending, AttachButton, AttachmentChips};
 use crate::state::AppState;
 use crate::ui::diffdialog::open_diff_dialog_at;
 use crate::ui::drafts;
@@ -70,6 +70,8 @@ pub(super) fn AgentChatSection(
     // it, so the clear lands as a fresh, empty element.
     let mut generation = use_signal(|| 0u32);
     let blank = text.read().trim().is_empty();
+    // An image paste still being read: sending now would outrun its attach.
+    let pasting = paste_pending(card_id);
     let request_title = request_title
         .unwrap_or_else(|| "Sends the work back to the agent with this text".to_string());
     let request_label = match (blank, request_label_nonblank) {
@@ -130,7 +132,7 @@ pub(super) fn AgentChatSection(
                 if let Some(on_request) = on_request {
                     button {
                         class: "btn",
-                        disabled: blank && !request_enabled_when_blank,
+                        disabled: (blank && !request_enabled_when_blank) || pasting,
                         onclick: move |_| {
                             let t = text.read().trim().to_string();
                             if !t.is_empty() || request_enabled_when_blank {
@@ -145,7 +147,7 @@ pub(super) fn AgentChatSection(
                 }
                 button {
                     class: "btn",
-                    disabled: blank,
+                    disabled: blank || pasting,
                     title: "A read-only run: the agent answers here and the card stays exactly where it is",
                     onclick: move |_| {
                         let q = text.read().trim().to_string();

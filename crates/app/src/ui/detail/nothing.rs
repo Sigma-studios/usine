@@ -41,6 +41,9 @@ pub(super) fn NothingToDoPanel(
         ),
     };
     let blank = note.read().trim().is_empty();
+    // A pasted image is still being read off the clipboard: hold sends until
+    // it is attached so it isn't left behind for the next message.
+    let pasting = super::edit::paste_pending(card_id);
     // One primary action at a time: agreeing (Mark done) while the box is
     // empty, sending the message once the user has typed one.
     let (done_class, send_class) = if blank {
@@ -112,7 +115,7 @@ pub(super) fn NothingToDoPanel(
                 button {
                     class: "{send_class}",
                     "data-submit": "1",
-                    disabled: blank,
+                    disabled: blank || pasting,
                     title: format!("{send_title} ({})", crate::ui::shortcuts::submit_hint()),
                     onclick: move |_| {
                         let text = note.read().trim().to_string();
@@ -130,6 +133,7 @@ pub(super) fn NothingToDoPanel(
                 }
                 button {
                     class: "btn",
+                    disabled: pasting,
                     title: "{proceed_title}",
                     onclick: move |_| {
                         let text = note.read().trim().to_string();

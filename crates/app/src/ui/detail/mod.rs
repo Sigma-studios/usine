@@ -38,7 +38,8 @@ use edit::{Attachments, ConfigForm, EditableTask};
 // Shared with the sessions panel, which attaches files to its messages the
 // same way.
 pub(crate) use edit::{
-    attach_from_clipboard, image_mime, AttachButton, AttachmentChips, AttachmentPreview,
+    attach_from_clipboard, image_mime, paste_pending, AttachButton, AttachmentChips,
+    AttachmentPreview,
 };
 use fixes::FixSelection;
 use nothing::NothingToDoPanel;
@@ -986,7 +987,7 @@ pub(crate) fn InterventionPanel(
                         class: "btn primary",
                         "data-submit": "1",
                         title: format!("Answer ({})", crate::ui::shortcuts::submit_hint()),
-                        disabled: !can_send,
+                        disabled: !can_send || paste_pending(card_id),
                         onclick: move |_| {
                             let mut parts: Vec<String> = Vec::new();
                             if let Some(opt) = selected.read().clone() {

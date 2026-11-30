@@ -18,6 +18,9 @@ pub(super) fn PrCreateForm(card: Card) -> Element {
     let forge = state.forge_of(project_id);
     let host = forge.display_name();
     let embeds_images = forge.embeds_pr_images();
+    // A body image paste still being read: creating or merging now would send
+    // the body without its placeholder and outrun the attach.
+    let pasting = super::edit::paste_pending(id);
     let identity_label = forge.identity_label();
     // The form fields are drafts: typed-but-unsent text survives deselects and
     // the card moving between the parked states. The seeded ones (title,
@@ -392,7 +395,7 @@ pub(super) fn PrCreateForm(card: Card) -> Element {
                         class: "btn primary",
                         "data-submit": "1",
                         title: format!("Create PR ({})", crate::ui::shortcuts::submit_hint()),
-                        disabled: !branch_ready,
+                        disabled: !branch_ready || pasting,
                         onclick: {
                             let branch = clean_branch.clone();
                             move |_| {
@@ -420,7 +423,7 @@ pub(super) fn PrCreateForm(card: Card) -> Element {
                     }
                     button {
                         class: "btn",
-                        disabled: !branch_ready,
+                        disabled: !branch_ready || pasting,
                         onclick: {
                             let branch = clean_branch.clone();
                             move |_| {
@@ -466,7 +469,7 @@ pub(super) fn PrCreateForm(card: Card) -> Element {
                 button {
                     class: "btn",
                     title: "Squashes the branch into one commit on {merge_target}, using the title and description above as its message",
-                    disabled: !has_branch,
+                    disabled: !has_branch || pasting,
                     onclick: {
                         let base = base.clone();
                         let merge_target = merge_target.clone();

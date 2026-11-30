@@ -85,7 +85,7 @@ pub(super) fn ConclusionPanel(
             }
             button {
                 class: "btn",
-                disabled: blank,
+                disabled: blank || super::edit::paste_pending(card_id),
                 "data-submit": "1",
                 title: format!(
                     "The agent re-investigates with this conclusion and every earlier round as context ({})",
@@ -118,6 +118,7 @@ pub(super) fn ConclusionPanel(
             h3 { "Turn into implementation" }
             button {
                 class: "btn primary",
+                disabled: super::edit::paste_pending(card_id),
                 title: "Continues this card as an implementation: every round's conclusion, your follow-ups, answers and any unsent note are folded into the task description; press Start and the design agent merges them into one plan.",
                 onclick: move |_| {
                     // Whatever is typed on the panel goes along — the core pairs

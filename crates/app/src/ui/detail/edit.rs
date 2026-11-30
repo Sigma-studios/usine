@@ -2,6 +2,7 @@
 //! the run configuration form. The title is edited in the panel header
 //! (`EditableTitle` in the parent module), which works in every card state.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -132,14 +133,53 @@ pub(super) fn refocus_at_end(id: &str) {
     ));
 }
 
+/// Image pastes still being read off the clipboard, counted per card (or
+/// session / new-session draft) id. The attach lands after the paste handler
+/// returns, so a send made in that window would reach the executor ahead of
+/// its `AttachImageBytes` and miss the image: send buttons read
+/// [`paste_pending`] and stay disabled until the count drops back to zero (the
+/// submit shortcut skips a disabled button, so it is held too).
+static PENDING_PASTES: GlobalSignal<HashMap<Uuid, u32>> = Signal::global(HashMap::new);
+
+/// Whether a paste into one of `id`'s fields is still being checked for an
+/// image. Reactive: a component reading it re-renders when the read finishes.
+pub(crate) fn paste_pending(id: Uuid) -> bool {
+    PENDING_PASTES.read().contains_key(&id)
+}
+
+fn begin_paste(id: Uuid) {
+    *PENDING_PASTES.write().entry(id).or_default() += 1;
+}
+
+fn end_paste(id: Uuid) {
+    let mut pending = PENDING_PASTES.write();
+    if let Some(n) = pending.get_mut(&id) {
+        *n -= 1;
+        if *n == 0 {
+            pending.remove(&id);
+        }
+    }
+}
+
 /// The `onpaste` handler every text field with an attach affordance uses: if
 /// the clipboard holds an image, attach it to the card; a text paste is
-/// unaffected, since [`clipboard_image_png`] returns `None` then and the
-/// webview's own paste has already run.
+/// unaffected, since the clipboard read finds no image and the webview's own
+/// paste goes ahead untouched.
+///
+/// The read runs in the background ([`clipboard_image_png_async`]), never in
+/// the handler itself: the webview waits on every event handler, so a blocking
+/// read would hold the paste and the whole UI until it returned. The task is
+/// spawned at the root (`spawn_forever`), not on the pasting component: closing
+/// the dialog or switching card mid-read must not drop the pasted image, and
+/// the attach only needs the id. While it runs, [`paste_pending`] holds sends.
 pub(crate) fn attach_from_clipboard(state: AppState, card_id: Uuid) {
-    if let Some(png) = clipboard_image_png() {
-        state.attach_image_bytes(card_id, png, None);
-    }
+    begin_paste(card_id);
+    dioxus::core::spawn_forever(async move {
+        if let Some(png) = clipboard_image_png_async().await {
+            state.attach_image_bytes(card_id, png, None);
+        }
+        end_paste(card_id);
+    });
 }
 
 /// The `onpaste` handler of a field whose text embeds what is pasted (the PR
@@ -147,29 +187,54 @@ pub(crate) fn attach_from_clipboard(state: AppState, card_id: Uuid) {
 /// under a chosen id, and insert `![pasted-N](usine-image:<id>)` at the caret
 /// of textarea `textarea_id`. Creating the PR swaps the placeholder for the
 /// hosted image. The insert dispatches `input`, so the field's draft follows.
+/// The clipboard is read in the background, so the placeholder lands at the
+/// caret as it stands once the read completes; sends stay held until the
+/// insert's `input` has been handled, so the PR body read at send has it.
 pub(super) fn paste_image_into(state: AppState, card_id: Uuid, textarea_id: &str) {
-    let Some(png) = clipboard_image_png() else {
-        return;
-    };
-    let id = Uuid::new_v4().to_string()[..8].to_string();
-    // The number the executor will give the file, so the alt text matches the
-    // chip (a second paste racing the first's echo can repeat it — cosmetic).
-    let n = usine_core::infra::paths::next_pasted_number(&state.card_attachments(card_id));
-    state.attach_image_bytes(card_id, png, Some(id.clone()));
-    dioxus::document::eval(&format!(
-        "(function(){{\
-           var el = document.getElementById('{textarea_id}');\
-           if (!el) return;\
-           el.focus();\
-           el.setRangeText('![pasted-{n}](usine-image:{id})', el.selectionStart, el.selectionEnd, 'end');\
-           el.dispatchEvent(new Event('input', {{ bubbles: true }}));\
-         }})();"
-    ));
+    let textarea_id = textarea_id.to_string();
+    begin_paste(card_id);
+    // Root-spawned like `attach_from_clipboard`; the desktop document (and so
+    // `eval`) is provided at the root scope, and the script itself bails when
+    // the textarea is gone.
+    dioxus::core::spawn_forever(async move {
+        if let Some(png) = clipboard_image_png_async().await {
+            let id = Uuid::new_v4().to_string()[..8].to_string();
+            // The number the executor will give the file, so the alt text
+            // matches the chip (a second paste racing the first's echo can
+            // repeat it — cosmetic).
+            let n = usine_core::infra::paths::next_pasted_number(&state.card_attachments(card_id));
+            state.attach_image_bytes(card_id, png, Some(id.clone()));
+            // Awaited: the dispatched `input` reaches Rust synchronously inside
+            // the script, so once it returns the field's signal has the text.
+            let _ = dioxus::document::eval(&format!(
+                "var el = document.getElementById('{textarea_id}');\
+                 if (!el) return false;\
+                 el.focus();\
+                 el.setRangeText('![pasted-{n}](usine-image:{id})', el.selectionStart, el.selectionEnd, 'end');\
+                 el.dispatchEvent(new Event('input', {{ bubbles: true }}));\
+                 return true;"
+            ))
+            .await;
+        }
+        end_paste(card_id);
+    });
+}
+
+/// [`clipboard_image_png`] on a blocking worker thread. On Linux usine is an
+/// X11 client, and text copied inside usine is owned by usine's own UI thread:
+/// a read made from that thread can't be answered and waits out arboard's 4 s
+/// timeout. Off-thread, the UI loop stays free to answer it at once.
+async fn clipboard_image_png_async() -> Option<Vec<u8>> {
+    tokio::task::spawn_blocking(clipboard_image_png)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Read an image off the OS clipboard and PNG-encode it, if one is present.
 /// Returns `None` for a text paste (or when the clipboard has no image), so the
-/// caller can safely try this on every paste. Uses the native clipboard rather
+/// caller can try this on every paste — but blocking, so only off the UI
+/// thread (see [`clipboard_image_png_async`]). Uses the native clipboard rather
 /// than the webview paste payload, which doesn't reliably expose image bytes.
 fn clipboard_image_png() -> Option<Vec<u8>> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
@@ -536,6 +601,8 @@ pub(super) fn ConfigForm(card: Card) -> Element {
                 // ⌘↩ from the description (a separate section) reaches this
                 // through the `submit-scope` wrapper in `detail/mod.rs`.
                 "data-submit": "1",
+                // A description paste still being checked for an image.
+                disabled: paste_pending(id),
                 title: format!("{start_label} ({})", crate::ui::shortcuts::submit_hint()),
                 onclick: move |_| state.send(ExecutorCommand::Start { card_id: id }),
                 "{start_label}"

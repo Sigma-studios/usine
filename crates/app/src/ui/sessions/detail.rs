@@ -18,8 +18,8 @@ use crate::ui::confirm::{
     request_confirm, request_confirm_with_note, ConfirmAction, ConfirmRequest,
 };
 use crate::ui::detail::{
-    attach_from_clipboard, image_mime, AttachButton, AttachmentChips, AttachmentPreview,
-    InterventionPanel,
+    attach_from_clipboard, image_mime, paste_pending, AttachButton, AttachmentChips,
+    AttachmentPreview, InterventionPanel,
 };
 use crate::ui::drafts;
 use crate::ui::widgets::{model_label, provider_value, ArtifactText};
@@ -709,7 +709,10 @@ fn Composer(
     let mut dragging = use_signal(|| false);
     let has_files = !state.card_attachments(session_id).is_empty();
     let blank = text.read().trim().is_empty();
-    let can_send = not_started || !blank || has_files || (!running && has_queue);
+    // An image paste still being read: sending now would outrun its attach
+    // (and pick live steering over queueing, which files rule out).
+    let can_send = !paste_pending(session_id)
+        && (not_started || !blank || has_files || (!running && has_queue));
     let live = steerable && !has_files;
     let (label, tip, placeholder) = if not_started {
         (

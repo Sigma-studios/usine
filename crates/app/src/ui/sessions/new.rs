@@ -16,7 +16,7 @@ use super::{
     claude_code_folders, dedup_existing, expand_tilde, folder_suggestions, home_dir, shorten_home,
 };
 use crate::state::AppState;
-use crate::ui::detail::{attach_from_clipboard, AttachButton, AttachmentChips};
+use crate::ui::detail::{attach_from_clipboard, paste_pending, AttachButton, AttachmentChips};
 use crate::ui::widgets::{parse_provider, provider_value, ModelEffortPicker};
 
 /// The open dialog's pre-minted session id; `None` when closed.
@@ -114,13 +114,17 @@ fn NewSessionDialog(draft_id: Uuid) -> Element {
     let folder_ok = resolved.is_absolute() && resolved.is_dir();
     let has_files = !state.card_attachments(draft_id).is_empty();
     let starting = STARTING();
-    let can_start = !starting && folder_ok && (!prompt.read().trim().is_empty() || has_files);
+    // An image paste still being read is held off both ways: a start would
+    // outrun its attach, and a cancel would leave it staged under a dead id.
+    let pasting = paste_pending(draft_id);
+    let can_start =
+        !starting && !pasting && folder_ok && (!prompt.read().trim().is_empty() || has_files);
     let hint = crate::ui::shortcuts::submit_hint();
 
     // Closing without starting drops the files staged under the draft id.
     // Not while a start is pending: those files are the session's now.
     let cancel = move || {
-        if *STARTING.peek() {
+        if *STARTING.peek() || paste_pending(draft_id) {
             return;
         }
         for p in state.card_attachments(draft_id) {
@@ -293,7 +297,7 @@ fn NewSessionDialog(draft_id: Uuid) -> Element {
                     }
                 }
                 div { class: "modal-actions",
-                    button { class: "btn", disabled: starting, onclick: move |_| cancel(), "Cancel" }
+                    button { class: "btn", disabled: starting || pasting, onclick: move |_| cancel(), "Cancel" }
                     button {
                         class: "btn",
                         title: "Save it for later — it waits in the list and counts toward the attention badge until you start, block or archive it.",
