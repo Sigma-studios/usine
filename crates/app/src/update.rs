@@ -14,7 +14,9 @@
 //!
 //! The UI half lives in `ui/update.rs`; this module holds the process work and
 //! the small pure helpers it is tested through. Demo mode (`USINE_SIM=1`)
-//! simulates the whole flow without touching git or cargo.
+//! simulates the whole flow without touching git or cargo. A build that
+//! doesn't know its commit (a Nix or tarball build, with no git at build time)
+//! gets no update control at all — see [`check_supported`].
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -159,6 +161,18 @@ fn launch_check_enabled_from(no_check: Option<OsString>) -> bool {
 /// The short form of the running commit, for the tooltip.
 pub fn build_sha_short() -> &'static str {
     BUILD_SHA.get(..7).unwrap_or(BUILD_SHA)
+}
+
+/// Whether this copy can check for updates at all. A build that doesn't know
+/// its commit (a Nix or tarball build, with no git at build time) has nothing
+/// to compare against `main`, so the update control isn't shown. Demo mode
+/// simulates the flow either way.
+pub fn check_supported() -> bool {
+    check_supported_from(BUILD_SHA, demo_mode())
+}
+
+fn check_supported_from(sha: &str, demo: bool) -> bool {
+    demo || !sha.is_empty()
 }
 
 /// What a check found.
@@ -412,6 +426,16 @@ fn process_alive(_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_without_a_commit_cannot_check() {
+        assert!(!check_supported_from("", false));
+        assert!(check_supported_from("", true));
+        assert!(check_supported_from(
+            "e88b4f2c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a",
+            false
+        ));
+    }
 
     #[test]
     fn a_binary_in_cargo_home_bin_is_installed() {

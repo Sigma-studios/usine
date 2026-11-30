@@ -18,7 +18,8 @@
 //! fallback is on and, when a balance was entered in Settings, the estimated
 //! credits left.
 //!
-//! The far right holds the update control (`ui/update.rs`).
+//! The far right holds the update control (`ui/update.rs`), when the build
+//! knows its commit.
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,6 +34,7 @@ use uuid::Uuid;
 use crate::state::AppState;
 use crate::ui::update::UpdateControl;
 use crate::ui::widgets::provider_value;
+use crate::update;
 
 #[component]
 pub fn UsageBar() -> Element {
@@ -157,7 +159,9 @@ pub fn UsageBar() -> Element {
                     "↻"
                 }
             }
-            UpdateControl {}
+            if update::check_supported() {
+                UpdateControl {}
+            }
             span { class: "info-tip up", "{label}" }
         }
     }

@@ -7,7 +7,9 @@
 //! after the restart.) Until the toggle is on, the "Update available" label
 //! stays clickable, to check again for a fresh commit count. The bar is always mounted, so the control owns its state —
 //! and the one automatic check per launch, [`LAUNCH_CHECK_DELAY`] in. The
-//! process work lives in `crate::update`.
+//! process work lives in `crate::update`. The bar only mounts this control
+//! when `update::check_supported()` is true: a build that doesn't know its
+//! commit has nothing to check against, so it gets no control (and no error).
 
 use std::time::Duration;
 
