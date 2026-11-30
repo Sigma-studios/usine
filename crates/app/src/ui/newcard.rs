@@ -4,6 +4,7 @@
 //! as `confirm` / `adoptdialog`: a global holds the pending request, and the
 //! host renders the overlay at the app root.
 
+use super::dropdown::{Dropdown, DropdownItem};
 use dioxus::prelude::*;
 use usine_core::{Card, Project};
 use uuid::Uuid;
@@ -98,17 +99,13 @@ fn ProjectPicker(intent: NewCardIntent) -> Element {
                 h3 { class: "modal-title", "{title}" }
                 div { class: "field",
                     label { r#for: "newcard-project", "Project" }
-                    select {
-                        id: "newcard-project",
-                        onchange: move |e| picked.set(e.value()),
-                        option { value: "", selected: chosen.is_empty(), "Pick a project…" }
-                        for p in projects.iter() {
-                            option {
-                                value: "{p.id}",
-                                selected: chosen == p.id.to_string(),
-                                "{p.name}"
-                            }
-                        }
+                    Dropdown {
+                        id: "newcard-project".to_string(),
+                        value: chosen.clone(),
+                        items: std::iter::once(DropdownItem::opt("", "Pick a project…"))
+                            .chain(projects.iter().map(|p| DropdownItem::opt(p.id.to_string(), p.name.clone())))
+                            .collect::<Vec<_>>(),
+                        on_change: move |v: String| picked.set(v),
                     }
                     // Same-named folders are told apart by path in the sidebar;
                     // do the same here so the choice is unambiguous.

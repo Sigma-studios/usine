@@ -1,6 +1,7 @@
 //! App-level keyboard shortcuts that no single component owns:
 //!  - Escape closes the topmost dismissable thing — an open card menu first,
-//!    otherwise the detail panel.
+//!    otherwise the detail panel. An open dropdown list (`ui/dropdown.rs`)
+//!    owns its own Escape, so this one stands aside while it's showing.
 //!  - ⌘⇧N (Ctrl+Shift+N off macOS) opens the new-session dialog from anywhere.
 //!  - ⌘↩ (Ctrl+↩ off macOS) presses a form's main button from anywhere in the
 //!    form. A form opts in with two plain attributes: `data-submit-scope` on
@@ -76,6 +77,8 @@ pub fn ShortcutHost() -> Element {
         //    PR body, answer box) is the same story: Escape there must not
         //    close the surface being typed into. This also covers the search
         //    box, which owns its own Escape.
+        //  - an open dropdown list closes itself on Escape; the panel behind it
+        //    must stay.
         // The card menu has no Escape of its own, so this handler closes it —
         // it floats above the panel, and Escape should peel off the top layer.
         let js = "if (window.__usineEscKeydown)\
@@ -89,9 +92,10 @@ pub fn ShortcutHost() -> Element {
                     }\
                     if (e.key !== 'Escape') return;\
                     if (document.querySelector('.modal-overlay')) return;\
+                    if (document.querySelector('.dd-list')) return;\
                     var a = document.activeElement;\
                     if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA'\
-                              || a.tagName === 'SELECT' || a.isContentEditable)) return;\
+                              || a.isContentEditable)) return;\
                     dioxus.send('escape');\
                   };\
                   document.addEventListener('keydown', window.__usineEscKeydown);";

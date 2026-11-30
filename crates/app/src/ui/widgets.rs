@@ -4,6 +4,8 @@
 use dioxus::prelude::*;
 use usine_core::{supported_efforts, Effort, ModelSpec, Provider, SEVERITY_LEVELS};
 
+use super::dropdown::{Dropdown, DropdownItem};
+
 /// Selectable model ids per provider.
 pub(crate) fn models_for(provider: Provider) -> &'static [&'static str] {
     match provider {
@@ -84,18 +86,35 @@ pub(crate) fn SeverityPicker(severity: String, on_change: EventHandler<String>) 
         format!("sev sev-{severity}")
     };
     rsx! {
-        select {
-            class: "{class}",
-            value: "{severity}",
-            title: "Criticality published with this comment",
-            "aria-label": "Criticality",
-            onchange: move |e: Event<FormData>| on_change.call(e.value()),
-            option { value: "", selected: severity.is_empty(), "\u{2014}" }
-            for level in SEVERITY_LEVELS.iter() {
-                option { value: "{level}", selected: severity.as_str() == *level, "{level}" }
-            }
+        Dropdown {
+            class: class,
+            value: severity.clone(),
+            title: "Criticality published with this comment".to_string(),
+            aria_label: "Criticality".to_string(),
+            items: severity_items(),
+            on_change: move |v: String| on_change.call(v),
         }
     }
+}
+
+fn severity_items() -> Vec<DropdownItem> {
+    std::iter::once(DropdownItem::opt("", "\u{2014}"))
+        .chain(SEVERITY_LEVELS.iter().map(|l| DropdownItem::opt(*l, *l)))
+        .collect()
+}
+
+fn model_items(models: &[&str]) -> Vec<DropdownItem> {
+    models
+        .iter()
+        .map(|m| DropdownItem::opt(*m, model_label(m)))
+        .collect()
+}
+
+fn effort_items(provider: Provider, model: &str) -> Vec<DropdownItem> {
+    supported_efforts(provider, model)
+        .iter()
+        .map(|ef| DropdownItem::opt(ef.label(), ef.label()))
+        .collect()
 }
 
 /// A model dropdown + effort dropdown. Emits the updated [`ModelSpec`] on change.
@@ -111,31 +130,26 @@ pub(crate) fn ModelEffortPicker(
 
     rsx! {
         div { class: "row",
-            select {
-                value: "{model}",
-                onchange: {
+            Dropdown {
+                value: model.clone(),
+                items: model_items(models),
+                on_change: {
                     let spec = spec.clone();
                     // Switching models can strip the current effort (e.g. leaving a
                     // non-max Codex model on `xhigh`), so clamp it to the new model.
-                    move |e: Event<FormData>| {
-                        let model = e.value();
+                    move |model: String| {
                         let effort = spec.effort.clamp_to(supported_efforts(provider, &model));
                         on_change.call(ModelSpec { model, effort })
                     }
                 },
-                for m in models.iter() {
-                    option { value: "{m}", selected: model.as_str() == *m, "{model_label(m)}" }
-                }
             }
-            select {
-                value: effort.label(),
-                onchange: {
+            Dropdown {
+                value: effort.label().to_string(),
+                items: effort_items(provider, &model),
+                on_change: {
                     let spec = spec.clone();
-                    move |e: Event<FormData>| on_change.call(ModelSpec { model: spec.model.clone(), effort: parse_effort(&e.value()) })
+                    move |v: String| on_change.call(ModelSpec { model: spec.model.clone(), effort: parse_effort(&v) })
                 },
-                for ef in supported_efforts(provider, &model).iter().copied() {
-                    option { value: ef.label(), selected: ef == effort, "{ef.label()}" }
-                }
             }
         }
     }
@@ -159,12 +173,16 @@ pub(crate) fn OptionalModelEffortPicker(
 
     rsx! {
         div { class: "row",
-            select {
-                value: "{model}",
-                onchange: {
+            Dropdown {
+                value: model.clone(),
+                items: {
+                    let mut items = vec![DropdownItem::opt("", inherit_label.clone())];
+                    items.extend(model_items(models));
+                    items
+                },
+                on_change: {
                     let spec = spec.clone();
-                    move |e: Event<FormData>| {
-                        let model = e.value();
+                    move |model: String| {
                         if model.is_empty() {
                             on_change.call(None);
                             return;
@@ -180,21 +198,15 @@ pub(crate) fn OptionalModelEffortPicker(
                         on_change.call(Some(ModelSpec { model, effort }))
                     }
                 },
-                option { value: "", selected: model.is_empty(), "{inherit_label}" }
-                for m in models.iter() {
-                    option { value: "{m}", selected: model.as_str() == *m, "{model_label(m)}" }
-                }
             }
             if let Some(effort) = effort {
-                select {
-                    value: effort.label(),
-                    onchange: {
+                Dropdown {
+                    value: effort.label().to_string(),
+                    items: effort_items(provider, &model),
+                    on_change: {
                         let model = model.clone();
-                        move |e: Event<FormData>| on_change.call(Some(ModelSpec { model: model.clone(), effort: parse_effort(&e.value()) }))
+                        move |v: String| on_change.call(Some(ModelSpec { model: model.clone(), effort: parse_effort(&v) }))
                     },
-                    for ef in supported_efforts(provider, &model).iter().copied() {
-                        option { value: ef.label(), selected: ef == effort, "{ef.label()}" }
-                    }
                 }
             }
         }
@@ -793,9 +805,7 @@ fn parse_sep(line: &str) -> Option<Vec<Align>> {
 /// `---`, `***`, `___`, spaces allowed between.
 fn is_rule(line: &str) -> bool {
     let marks: Vec<char> = line.chars().filter(|c| !c.is_whitespace()).collect();
-    marks.len() >= 3
-        && ['-', '*', '_'].contains(&marks[0])
-        && marks.iter().all(|c| *c == marks[0])
+    marks.len() >= 3 && ['-', '*', '_'].contains(&marks[0]) && marks.iter().all(|c| *c == marks[0])
 }
 
 /// `#` through `######`, returning the level (which is also the byte offset of
@@ -872,7 +882,10 @@ enum MdInline {
     Em(String),
     Strike(String),
     /// Only for `http(s)` targets — anything else has nowhere to open.
-    Link { label: String, url: String },
+    Link {
+        label: String,
+        url: String,
+    },
     Path(String),
 }
 
@@ -1020,8 +1033,11 @@ fn link(rest: &str) -> Option<(&str, &str, usize)> {
         _ => None,
     })?;
     let url = &target[..end];
-    (!label.is_empty() && !url.is_empty() && !url.contains(char::is_whitespace))
-        .then_some((label, url, 1 + close + 2 + end + 1))
+    (!label.is_empty() && !url.is_empty() && !url.contains(char::is_whitespace)).then_some((
+        label,
+        url,
+        1 + close + 2 + end + 1,
+    ))
 }
 
 /// Flush accumulated plain text, pulling `path:line` references out of it.
@@ -1460,7 +1476,10 @@ mod md_table_tests {
         );
         // A relative target has nowhere to open: the label, as text — and a
         // path-shaped label still becomes a chip.
-        assert_eq!(md_inline("[foo](./foo)"), vec![MdInline::Text("foo".into())]);
+        assert_eq!(
+            md_inline("[foo](./foo)"),
+            vec![MdInline::Text("foo".into())]
+        );
         assert_eq!(
             md_inline("[src/a.rs:3](src/a.rs#L3)"),
             vec![MdInline::Path("src/a.rs:3".into())]
@@ -1490,7 +1509,10 @@ mod md_table_tests {
         );
         assert_eq!(
             md_inline("x ~~y `a~~b`"),
-            vec![MdInline::Text("x ~~y ".into()), MdInline::Code("a~~b".into())]
+            vec![
+                MdInline::Text("x ~~y ".into()),
+                MdInline::Code("a~~b".into())
+            ]
         );
         // But code may sit inside bold.
         assert_eq!(

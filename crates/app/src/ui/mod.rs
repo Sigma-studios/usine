@@ -10,6 +10,7 @@ mod confirm;
 mod detail;
 mod diffdialog;
 pub(crate) mod drafts;
+mod dropdown;
 mod icons;
 mod newcard;
 mod resize;

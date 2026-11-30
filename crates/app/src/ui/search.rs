@@ -68,6 +68,7 @@ pub fn SearchHost() -> Element {
                  e.preventDefault();\
                  dioxus.send(true);\
                }} else if (e.key === 'Escape'\
+                          && !document.querySelector('.dd-list')\
                           && document.getElementById('card-search-input')) {{\
                  e.preventDefault();\
                  dioxus.send(false);\

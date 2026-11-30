@@ -3,6 +3,7 @@
 //! transcript), and the drafted comments use the same checkbox-list markup as
 //! the card board's fix selection.
 
+use crate::ui::dropdown::{Dropdown, DropdownItem};
 use dioxus::prelude::*;
 use usine_core::{CheckStatus, DraftComment, ReviewEvent, ReviewStatus, ReviewTask};
 use uuid::Uuid;
@@ -466,16 +467,13 @@ fn DraftSelection(
             }
             div { class: "field",
                 label { "Verdict" }
-                select {
-                    value: "{event_value(verdict)}",
-                    onchange: move |e| reviewdraft::set_verdict(parse_event(&e.value())),
-                    for ev in ReviewEvent::all() {
-                        option {
-                            value: event_value(ev),
-                            selected: event_value(verdict) == event_value(ev),
-                            "{ev.label()}"
-                        }
-                    }
+                Dropdown {
+                    value: event_value(verdict).to_string(),
+                    items: ReviewEvent::all()
+                    .into_iter()
+                    .map(|ev| DropdownItem::opt(event_value(ev), ev.label()))
+                    .collect::<Vec<_>>(),
+                    on_change: move |v: String| reviewdraft::set_verdict(parse_event(&v)),
                 }
             }
             div { class: "row",

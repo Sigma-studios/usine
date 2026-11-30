@@ -2,6 +2,7 @@
 //! models for new cards and contributor-PR reviews across every project, plus
 //! app-wide config (open-in commands, run cap).
 
+use super::dropdown::{Dropdown, DropdownItem};
 use dioxus::prelude::*;
 use usine_core::{CardConfig, ForgeKind, PreviewPort, Project, AZURE_DEVOPS_PAT_ENV};
 use uuid::Uuid;
@@ -110,14 +111,15 @@ pub fn SettingsModal() -> Element {
                     h3 { "Default models for new cards" }
                     div { class: "field",
                         label { r#for: "settings-provider", "Provider" }
-                        select {
-                            id: "settings-provider",
-                            value: provider_value(provider),
-                            onchange: {
+                        Dropdown {
+                            id: "settings-provider".to_string(),
+                            value: provider_value(provider).to_string(),
+                            items: vec![DropdownItem::opt("claude", "Claude"), DropdownItem::opt("codex", "Codex")],
+                            on_change: {
                                 let settings = settings.clone();
-                                move |e: Event<FormData>| {
+                                move |v: String| {
                                     let mut s = settings.clone();
-                                    let p = parse_provider(&e.value());
+                                    let p = parse_provider(&v);
                                     let defaults = CardConfig::default_for(p);
                                     s.default_provider = p;
                                     s.default_plan = defaults.plan;
@@ -126,8 +128,6 @@ pub fn SettingsModal() -> Element {
                                     state.save_settings(s);
                                 }
                             },
-                            option { value: "claude", selected: provider_value(provider) == "claude", "Claude" }
-                            option { value: "codex", selected: provider_value(provider) == "codex", "Codex" }
                         }
                     }
                     div { class: "field",
@@ -736,40 +736,36 @@ fn ReviewsTab(pid: Uuid) -> Element {
                         }
                     }
                 }
-                select {
-                    class: "add-select",
-                    value: "",
-                    onchange: {
+                Dropdown {
+                    class: "add-select".to_string(),
+                    value: String::new(),
+                    placeholder: if !author_opts.is_empty() || !collab_opts.is_empty() {
+                        "+ Add contributor…".to_string()
+                    } else if pr_authors.is_empty() && people.is_empty() {
+                        // Nothing came back at all — an unauthenticated gh, or
+                        // a repo with no open PRs. Don't claim the lists are
+                        // exhausted by what's already selected.
+                        "No one found — type one below".to_string()
+                    } else {
+                        "Everyone found is already selected".to_string()
+                    },
+                    items: {
+                        let mut items = Vec::new();
+                        if !author_opts.is_empty() {
+                            items.push(DropdownItem::group("Open PR authors"));
+                            items.extend(author_opts.iter().map(|l| DropdownItem::opt(l.clone(), l.clone())));
+                        }
+                        if !collab_opts.is_empty() {
+                            items.push(DropdownItem::group(collaborators_label));
+                            items.extend(collab_opts.iter().map(|l| DropdownItem::opt(l.clone(), l.clone())));
+                        }
+                        items
+                    },
+                    on_change: {
                         let project = project.clone();
                         // Every option is a login gh gave us, so this can't fail.
-                        move |e: Event<FormData>| { let _ = add_contributor(state, &project, &e.value()); }
+                        move |v: String| { let _ = add_contributor(state, &project, &v); }
                     },
-                    option { value: "", disabled: true, selected: true,
-                        if !author_opts.is_empty() || !collab_opts.is_empty() {
-                            "+ Add contributor…"
-                        } else if pr_authors.is_empty() && people.is_empty() {
-                            // Nothing came back at all — an unauthenticated gh, or
-                            // a repo with no open PRs. Don't claim the lists are
-                            // exhausted by what's already selected.
-                            "No one found — type one below"
-                        } else {
-                            "Everyone found is already selected"
-                        }
-                    }
-                    if !author_opts.is_empty() {
-                        optgroup { label: "Open PR authors",
-                            for login in author_opts.iter() {
-                                option { key: "{login}", value: "{login}", "{login}" }
-                            }
-                        }
-                    }
-                    if !collab_opts.is_empty() {
-                        optgroup { label: "{collaborators_label}",
-                            for login in collab_opts.iter() {
-                                option { key: "{login}", value: "{login}", "{login}" }
-                            }
-                        }
-                    }
                 }
                 // Always available, not just when the lists come back empty: a
                 // fork contributor may have no open PR right now and is never a
@@ -857,31 +853,20 @@ fn ReviewsTab(pid: Uuid) -> Element {
                     }
                 }
             } else {
-                select {
-                    class: "add-select",
-                    value: "{current_reviewer}",
-                    onchange: {
+                Dropdown {
+                    class: "add-select".to_string(),
+                    value: current_reviewer.clone(),
+                    items: std::iter::once(DropdownItem::opt("", "— no default reviewer —"))
+                        .chain(people.iter().map(|l| DropdownItem::opt(l.clone(), l.clone())))
+                        .collect::<Vec<_>>(),
+                    on_change: {
                         let project = project.clone();
-                        move |e: Event<FormData>| {
-                            let v = e.value();
+                        move |v: String| {
                             let mut p = project.clone();
                             p.config.reviewer = if v.is_empty() { None } else { Some(v) };
                             state.save_project(p);
                         }
                     },
-                    option {
-                        value: "",
-                        selected: current_reviewer.is_empty(),
-                        "— no default reviewer —"
-                    }
-                    for login in people.iter() {
-                        option {
-                            key: "{login}",
-                            value: "{login}",
-                            selected: *login == current_reviewer,
-                            "{login}"
-                        }
-                    }
                 }
             }
         }
@@ -940,14 +925,17 @@ fn CodeHostSection(project: Project) -> Element {
                 }
             }
             div { class: "field",
-                select {
-                    class: "add-select",
-                    value: "{value(pinned)}",
-                    onchange: {
+                Dropdown {
+                    class: "add-select".to_string(),
+                    value: value(pinned).to_string(),
+                    items: std::iter::once(DropdownItem::opt("auto", format!("Auto-detect (currently {detected})")))
+                        .chain(ForgeKind::all().into_iter().map(|k| DropdownItem::opt(value(Some(k)), k.display_name())))
+                        .collect::<Vec<_>>(),
+                    on_change: {
                         let project = project.clone();
-                        move |e: Event<FormData>| {
+                        move |v: String| {
                             let mut p = project.clone();
-                            p.config.pinned_forge = match e.value().as_str() {
+                            p.config.pinned_forge = match v.as_str() {
                                 "github" => Some(ForgeKind::GitHub),
                                 "azure_devops" => Some(ForgeKind::AzureDevOps),
                                 _ => None,
@@ -957,15 +945,6 @@ fn CodeHostSection(project: Project) -> Element {
                             state.fetch_pr_authors(pid);
                         }
                     },
-                    option { value: "auto", selected: pinned.is_none(), "Auto-detect (currently {detected})" }
-                    for kind in ForgeKind::all() {
-                        option {
-                            key: "{value(Some(kind))}",
-                            value: "{value(Some(kind))}",
-                            selected: pinned == Some(kind),
-                            "{kind.display_name()}"
-                        }
-                    }
                 }
                 match project.config.effective_forge() {
                     ForgeKind::GitHub => rsx! {

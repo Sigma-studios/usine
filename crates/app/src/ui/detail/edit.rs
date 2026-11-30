@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::ui::dropdown::{Dropdown, DropdownItem};
 use base64::Engine as _;
 use dioxus::prelude::*;
 use usine_core::{Card, CardConfig, CardKind, ExecutorCommand};
@@ -490,21 +491,20 @@ pub(super) fn ConfigForm(card: Card) -> Element {
             h3 { "Configuration" }
             div { class: "field",
                 label { r#for: "config-provider", "Provider" }
-                select {
-                    id: "config-provider",
-                    value: provider_value(provider),
-                    onchange: move |e: Event<FormData>| {
+                Dropdown {
+                    id: "config-provider".to_string(),
+                    value: provider_value(provider).to_string(),
+                    items: vec![DropdownItem::opt("claude", "Claude"), DropdownItem::opt("codex", "Codex")],
+                    on_change: move |v: String| {
                         // Switching provider resets the models to that provider's
                         // defaults so the selectors always show valid options —
                         // but keeps the chosen mode (kind) intact.
                         state.update_card(id, |c| {
                             let kind = c.config.kind;
-                            c.config = CardConfig::default_for(parse_provider(&e.value()));
+                            c.config = CardConfig::default_for(parse_provider(&v));
                             c.config.kind = kind;
                         });
                     },
-                    option { value: "claude", selected: provider_value(provider) == "claude", "Claude" }
-                    option { value: "codex", selected: provider_value(provider) == "codex", "Codex" }
                 }
             }
             div { class: "field",

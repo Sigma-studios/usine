@@ -4,6 +4,7 @@
 //! inspecting the diff live in the card actions menu. Nothing here checks the
 //! branch out into the main working copy.
 
+use crate::ui::dropdown::{Dropdown, DropdownItem};
 use dioxus::prelude::*;
 use usine_core::{Card, CardState, ExecutorCommand, ReviewSub, MAX_VALIDATION_ATTEMPTS};
 
@@ -355,23 +356,13 @@ pub(super) fn PrCreateForm(card: Card) -> Element {
                     label { r#for: "pr-reviewer", "Reviewer" }
                     div { class: "row",
                         if has_people {
-                            select {
-                                id: "pr-reviewer",
-                                value: "{reviewer}",
-                                onchange: move |e| reviewer.set(e.value()),
-                                option {
-                                    value: "",
-                                    selected: reviewer.read().is_empty(),
-                                    "— no reviewer —"
-                                }
-                                for login in people.iter() {
-                                    option {
-                                        key: "{login}",
-                                        value: "{login}",
-                                        selected: *reviewer.read() == *login,
-                                        "{login}"
-                                    }
-                                }
+                            Dropdown {
+                                id: "pr-reviewer".to_string(),
+                                value: reviewer.read().clone(),
+                                items: std::iter::once(DropdownItem::opt("", "— no reviewer —"))
+                                    .chain(people.iter().map(|l| DropdownItem::opt(l.clone(), l.clone())))
+                                    .collect::<Vec<_>>(),
+                                on_change: move |v: String| reviewer.set(v),
                             }
                         } else {
                             input {

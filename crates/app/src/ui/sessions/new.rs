@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use crate::ui::dropdown::{Dropdown, DropdownItem};
 use dioxus::prelude::*;
 use usine_core::{ExecutorCommand, ModelSpec, Provider, SessionAccess};
 use uuid::Uuid;
@@ -234,19 +235,20 @@ fn NewSessionDialog(draft_id: Uuid) -> Element {
                 div { class: "field",
                     label { "Agent" }
                     div { class: "row",
-                        select {
-                            value: provider_value(current_provider),
-                            onchange: move |e| {
-                                let p: Provider = parse_provider(&e.value());
+                        Dropdown {
+                            value: provider_value(current_provider).to_string(),
+                            items: Provider::all()
+                                .into_iter()
+                                .map(|p| DropdownItem::opt(provider_value(p), p.label()))
+                                .collect::<Vec<_>>(),
+                            on_change: move |v: String| {
+                                let p: Provider = parse_provider(&v);
                                 if p != *provider.peek() {
                                     provider.set(p);
                                     // Another provider's models don't apply.
                                     spec.set(usine_core::CardConfig::default_for(p).implement);
                                 }
                             },
-                            for p in Provider::all() {
-                                option { value: provider_value(p), selected: p == current_provider, "{p.label()}" }
-                            }
                         }
                         ModelEffortPicker {
                             provider: current_provider,

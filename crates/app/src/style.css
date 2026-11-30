@@ -1,6 +1,8 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
+  /* WebKit-drawn controls (checkboxes, carets, autofill) follow the dark theme. */
+  color-scheme: dark;
   --bg: #0f1115;
   --panel: #171a21;
   --panel-2: #1d212b;
@@ -270,7 +272,7 @@ body.resizing .info-tip { visibility: hidden; opacity: 0; }
 
 /* ----- New card form ----- */
 .new-card { display: flex; flex-direction: column; gap: 6px; padding: 4px; }
-.new-card input, .new-card textarea, .new-card select {
+.new-card input, .new-card textarea {
   background: var(--panel); color: var(--text); border: 1px solid var(--border);
   border-radius: 6px; padding: 7px 9px; font-size: 13px; font-family: inherit; width: 100%;
 }
@@ -294,18 +296,6 @@ body.resizing .info-tip { visibility: hidden; opacity: 0; }
 }
 .add-card:hover { border-color: var(--accent); color: var(--accent); }
 
-/* Replace the native (glassy) select control with one matching the dark theme. */
-select {
-  appearance: none;
-  -webkit-appearance: none;
-  background-color: var(--panel-2);
-  background-image: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="%238b93a3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>');
-  background-repeat: no-repeat;
-  background-position: right 10px center;
-  padding-right: 30px;
-  cursor: pointer;
-}
-select option { background: var(--panel-2); color: var(--text); }
 
 /* ----- Card ----- */
 .card {
@@ -361,6 +351,46 @@ select option { background: var(--panel-2); color: var(--text); }
 .menu-item:hover { background: var(--surface-hover); }
 .menu-item.danger { color: var(--red); }
 .menu-item.danger:hover { background: var(--red-border); }
+
+/* ----- Dropdown (ui/dropdown.rs): replaces the native <select>, whose open
+   list is an OS popup page CSS can't reach (white GTK on Linux). The list is
+   `position: fixed`, placed by the component next to its trigger. */
+.dd { position: relative; min-width: 0; }
+.dd-trigger {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 7px 9px; font-size: 13px; font-family: inherit;
+  text-align: left; cursor: pointer;
+}
+.dd-trigger:hover { border-color: var(--border-hover); }
+.dd-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dd-trigger.open { border-color: var(--accent); }
+.dd-trigger:disabled { opacity: 0.6; cursor: default; }
+.dd-trigger:disabled:hover { border-color: var(--border); }
+.dd-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-chevron { flex: none; display: flex; color: var(--muted); }
+.dd-chevron svg { width: 12px; height: 12px; transform: rotate(-90deg); }
+/* Above every modal (confirm overlays sit at 2400): a picker can live in any. */
+.dd-backdrop { position: fixed; inset: 0; z-index: 2900; }
+.dd-list {
+  position: fixed; z-index: 2901; overflow-y: auto; outline: none;
+  /* Wheeling past either end mustn't scroll a modal/panel under the list. */
+  overscroll-behavior: contain;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  padding: 4px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.dd-option {
+  color: var(--text); cursor: pointer; padding: 7px 10px; border-radius: 5px;
+  font-size: 13px; white-space: nowrap; user-select: none; -webkit-user-select: none;
+  /* The list is capped to the window (`max-width` from `place()`). */
+  overflow: hidden; text-overflow: ellipsis;
+}
+.dd-option.hl { background: var(--surface-hover); }
+.dd-option.selected { color: var(--accent); }
+.dd-group {
+  padding: 8px 10px 4px; font-size: 11px; text-transform: uppercase;
+  letter-spacing: 0.05em; color: var(--muted); cursor: default;
+}
 .card-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .badge { font-size: 11px; padding: 2px 7px; border-radius: 6px; background: var(--panel-2); color: var(--muted); }
 .badge.provider.claude { background: var(--badge-claude-bg); color: var(--badge-claude-fg); }
@@ -539,7 +569,7 @@ select option { background: var(--panel-2); color: var(--text); }
 .checkbox-row input { width: auto; margin: 0; flex: 0 0 auto; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 12px; color: var(--muted); }
-.field input, .field textarea, .field select {
+.field input, .field textarea {
   background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
   border-radius: 6px; padding: 7px 9px; font-size: 13px; font-family: inherit;
 }
@@ -750,10 +780,16 @@ select option { background: var(--panel-2); color: var(--text); }
 .sev-low { color: var(--muted); }
 /* The severity picker wears the pill's look: the level is editable, but it
    still reads as a badge rather than a form control. */
-select.sev { appearance: none; -webkit-appearance: none; cursor: pointer; font-family: inherit; line-height: 1.4; }
-select.sev:hover { border-color: var(--muted); }
-select.sev:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-select.sev option { text-transform: none; color: var(--text); background: var(--panel); }
+.dd-trigger.sev {
+  width: auto; gap: 0; padding: 2px 6px; font-size: 10px; line-height: 1.4;
+  border-radius: 4px; color: var(--muted); background: var(--panel);
+}
+.dd-trigger.sev.sev-critical { color: var(--red); background: var(--red-wash); border-color: var(--red-border); }
+.dd-trigger.sev.sev-high { color: var(--amber); background: var(--amber-wash); border-color: var(--amber-border); }
+.dd-trigger.sev.sev-medium { color: var(--accent); background: rgba(108, 140, 255, 0.12); border-color: rgba(108, 140, 255, 0.3); }
+.dd-trigger.sev .dd-chevron { display: none; }
+.dd-trigger.sev:hover, .dd-trigger.sev.open { border-color: var(--muted); }
+.dd:has(> .dd-trigger.sev) { flex: none; }
 .verdict-tag.verdict-yes { color: var(--green); border-color: rgba(63, 185, 80, 0.35); }
 .verdict-tag.verdict-no { color: var(--muted); }
 
@@ -881,9 +917,8 @@ select.sev option { text-transform: none; color: var(--text); background: var(--
    own commit onto someone else's branch — the accent edge says "not the same
    button as last time". */
 .review-fix-bar { border-top: 1px solid var(--accent); }
-.review-validate-actions select {
-  background: var(--panel); color: var(--text); border: 1px solid var(--border);
-  border-radius: 6px; padding: 6px 8px; font-size: 12px; font-family: inherit;
+.review-validate-actions .dd-trigger {
+  width: auto; background: var(--panel); padding: 6px 8px; font-size: 12px;
 }
 
 .settings-modal { width: 420px; }

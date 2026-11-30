@@ -10,6 +10,7 @@
 //! description is mandatory — it becomes the card's task statement, which
 //! every downstream agent run (review, fixes) reads as the statement of intent.
 
+use crate::ui::dropdown::{Dropdown, DropdownItem};
 use dioxus::prelude::*;
 use usine_core::{DirtyAction, ForgeKind, OpenPr};
 use uuid::Uuid;
@@ -219,12 +220,26 @@ fn AdoptDialog(project_id: Uuid) -> Element {
                 div { class: "adopt-form",
                     div { class: "field",
                         label { r#for: "adopt-branch", "Branch or pull request" }
-                        select {
-                            id: "adopt-branch",
-                            onchange: {
+                        Dropdown {
+                            id: "adopt-branch".to_string(),
+                            value: picked.clone(),
+                            items: {
+                                let mut items = vec![DropdownItem::opt("", "Pick a branch or PR…")];
+                                if !prs.is_empty() {
+                                    items.push(DropdownItem::group("Pull requests"));
+                                    items.extend(prs.iter().map(|p| {
+                                        DropdownItem::opt(format!("pr:{}", p.number), pr_label(forge, p))
+                                    }));
+                                }
+                                if !refs.is_empty() {
+                                    items.push(DropdownItem::group("Branches"));
+                                    items.extend(refs.iter().map(|r| DropdownItem::opt(r.clone(), r.clone())));
+                                }
+                                items
+                            },
+                            on_change: {
                                 let prs = prs.clone();
-                                move |e: FormEvent| {
-                                    let value = e.value();
+                                move |value: String| {
                                     match parse_pick(&value) {
                                         Pick::Pr(n) => {
                                             let pr = prs.iter().find(|p| p.number == n);
@@ -260,25 +275,6 @@ fn AdoptDialog(project_id: Uuid) -> Element {
                                     source.set(value);
                                 }
                             },
-                            option { value: "", selected: picked.is_empty(), "Pick a branch or PR…" }
-                            if !prs.is_empty() {
-                                optgroup { label: "Pull requests",
-                                    for p in prs.iter() {
-                                        option {
-                                            value: "pr:{p.number}",
-                                            selected: pick == Pick::Pr(p.number),
-                                            {pr_label(forge, p)}
-                                        }
-                                    }
-                                }
-                            }
-                            if !refs.is_empty() {
-                                optgroup { label: "Branches",
-                                    for r in refs.iter() {
-                                        option { value: "{r}", selected: picked == *r, "{r}" }
-                                    }
-                                }
-                            }
                         }
                     }
                     if refs.is_empty() && prs.is_empty() {

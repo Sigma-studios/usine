@@ -20,6 +20,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use super::dropdown::{Dropdown, DropdownItem};
 use dioxus::prelude::*;
 use usine_core::{
     anchor_drafts, DiffFile, DiffLineKind, DiffState, DraftComment, ExecutorCommand, FileStatus,
@@ -837,17 +838,14 @@ fn ValidateBar(review_id: Uuid) -> Element {
                 }
             }
             div { class: "review-validate-actions",
-                select {
-                    "aria-label": "Review verdict",
-                    value: "{event_value(verdict)}",
-                    onchange: move |e| reviewdraft::set_verdict(parse_event(&e.value())),
-                    for ev in ReviewEvent::all() {
-                        option {
-                            value: event_value(ev),
-                            selected: event_value(verdict) == event_value(ev),
-                            "{ev.label()}"
-                        }
-                    }
+                Dropdown {
+                    aria_label: "Review verdict".to_string(),
+                    value: event_value(verdict).to_string(),
+                    items: ReviewEvent::all()
+                        .into_iter()
+                        .map(|ev| DropdownItem::opt(event_value(ev), ev.label()))
+                        .collect::<Vec<_>>(),
+                    on_change: move |v: String| reviewdraft::set_verdict(parse_event(&v)),
                 }
                 button {
                     class: "btn primary",
