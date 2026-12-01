@@ -622,11 +622,12 @@ impl Executor {
         self.emit_preview(card_id, PreviewStatus::Running, urls);
 
         // Reaper: on exit, report Stopped/Failed iff this generation still owns the
-        // slot. An intentional stop/relaunch removes the entry first, so the reaper
-        // stays quiet and doesn't clobber the new run's status. Either way the
-        // worktree's preview-info file no longer describes a live app, so drop it
-        // (a relaunch rewrites it). Spawned only after `Running` went out, so an
-        // app that dies instantly can't have its `Failed` overtaken by it.
+        // slot, and toast a failure. An intentional stop/relaunch removes the entry
+        // first, so the reaper stays quiet (no status, no toast) and doesn't clobber
+        // the new run's status. Either way the worktree's preview-info file no
+        // longer describes a live app, so drop it (a relaunch rewrites it).
+        // Spawned only after `Running` went out, so an app that dies instantly
+        // can't have its `Failed` overtaken by it.
         let previews = self.previews.clone();
         let evt_tx = self.evt_tx.clone();
         let store = self.store.clone();
@@ -649,16 +650,34 @@ impl Executor {
                 }
                 Err(e) => PreviewStatus::Failed(format!("the app process errored: {e}")),
             };
-            if let PreviewStatus::Failed(reason) = &update {
+            // A crash can come long after the click that started the preview,
+            // so the red button alone is easy to miss: toast it too, naming
+            // the card (or the review task's PR) it belongs to.
+            let toast = if let PreviewStatus::Failed(reason) = &update {
                 transcript(
                     &store,
                     &evt_tx,
                     card_id,
                     format!("✕ Preview failed: {reason}"),
                 );
-            }
+                let title = store
+                    .get_card(card_id)
+                    .map(|c| c.title)
+                    .or_else(|_| store.get_review_task(card_id).map(|t| t.pr_title))
+                    .ok();
+                Some(match title {
+                    Some(title) => format!("Preview of “{title}” failed: {reason}"),
+                    None => format!("Preview failed: {reason}"),
+                })
+            } else {
+                None
+            };
             let _ =
                 evt_tx.unbounded_send(ExecutorEvent::preview_updated(card_id, update, Vec::new()));
+            if let Some(message) = toast {
+                let _ =
+                    evt_tx.unbounded_send(ExecutorEvent::toast(card_id, Severity::Error, message));
+            }
         });
         Ok(())
     }

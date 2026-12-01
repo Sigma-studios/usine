@@ -175,4 +175,15 @@ async fn crashing_app_quotes_its_output() {
         persisted(&store, card_id).contains("EADDRINUSE :3000"),
         "the app's failure should be persisted"
     );
+    // A crash after `Running` is toasted too, naming the card.
+    let toast = wait_for(&mut rx, |e| match &e.kind {
+        ExecutorEventKind::Toast {
+            severity: Severity::Error,
+            message,
+        } if e.card_id == card_id => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(toast.contains("EADDRINUSE :3000"), "toast: {toast}");
+    assert!(toast.contains("“c”"), "toast should name the card: {toast}");
 }
