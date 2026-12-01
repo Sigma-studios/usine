@@ -314,6 +314,44 @@ async fn a_follow_up_resumes_the_stored_conversation() {
 }
 
 #[tokio::test]
+async fn messaging_an_archived_session_resumes_and_unarchives_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let spy = SpyFactory::default();
+    let (handle, mut rx) = spawn(&store, &spy);
+    let id = Uuid::new_v4();
+    create(&handle, id, folder.path(), "first");
+    let s = wait_status(&mut rx, id, finished).await;
+    let cli_session = s.last_session.clone().unwrap();
+
+    handle.send(ExecutorCommand::ArchiveSession {
+        session_id: id,
+        archived: true,
+    });
+    wait_for(&mut rx, |e| match &e.kind {
+        ExecutorEventKind::SessionUpdated(s) if s.id == id && s.archived => Some(()),
+        _ => None,
+    })
+    .await;
+
+    handle.send(ExecutorCommand::SendSessionMessage {
+        session_id: id,
+        text: "second".into(),
+    });
+    let running = wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
+    assert!(!running.archived);
+    let s = wait_status(&mut rx, id, finished).await;
+
+    assert!(!s.archived);
+    assert!(!store.get_session(id).unwrap().archived);
+    assert_eq!(
+        spy.last().resume_session.as_deref(),
+        Some(cli_session.as_str())
+    );
+    assert_eq!(s.turns.len(), 4);
+}
+
+#[tokio::test]
 async fn clearing_wipes_and_starts_fresh() {
     let folder = tempfile::tempdir().unwrap();
     let files = tempfile::tempdir().unwrap();

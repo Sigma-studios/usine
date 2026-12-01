@@ -432,8 +432,10 @@ impl Session {
         std::mem::take(&mut self.queued)
     }
 
-    /// Apply a status transition. Only the status moves here; turns, unread
-    /// and cost are the executor's business.
+    /// Apply a status transition. Only the status moves here (plus clearing
+    /// the stale status note and unarchiving when a new turn starts — a
+    /// session picked back up leaves the archive); turns, unread and cost
+    /// are the executor's business.
     pub fn apply(&mut self, t: SessionTransition) -> Result<()> {
         use SessionStatus as S;
         use SessionTransition as T;
@@ -462,8 +464,11 @@ impl Session {
             }
         };
         if matches!(next, S::Running) {
-            // A new turn: the previous one's progress line is stale.
+            // A new turn: the previous one's progress line is stale, and a
+            // session picked back up from the archive returns to the main
+            // list rather than running hidden in the Archived section.
             self.status_note = None;
+            self.archived = false;
         }
         self.status = next;
         Ok(())
@@ -1177,6 +1182,27 @@ mod tests {
         s.push_turn(SessionTurn::new(SessionTurnKind::Answer, "Speed"));
         s.push_turn(SessionTurn::new(SessionTurnKind::Interrupted, "Interrupted by user"));
         assert_eq!(s.last_resendable_turn().unwrap().text, "Speed");
+    }
+
+    #[test]
+    fn starting_a_turn_unarchives() {
+        let mut s = session();
+        s.apply(SessionTransition::TurnDone).unwrap();
+        s.archived = true;
+        s.apply(SessionTransition::StartTurn).unwrap();
+        assert!(s.is_running());
+        assert!(!s.archived);
+
+        s.apply(SessionTransition::NeedsInput(question())).unwrap();
+        s.archived = true;
+        s.apply(SessionTransition::Answer).unwrap();
+        assert!(s.is_running());
+        assert!(!s.archived);
+
+        // Ending a turn leaves the flag alone.
+        s.archived = true;
+        s.apply(SessionTransition::TurnDone).unwrap();
+        assert!(s.archived);
     }
 
     fn started(id: &str, parent: Option<&str>, kind: BgTaskKind, desc: &str) -> TaskEvent {

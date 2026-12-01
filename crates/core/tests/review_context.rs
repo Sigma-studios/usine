@@ -215,6 +215,14 @@ async fn a_do_over_drops_the_plan_so_it_cant_leak_into_the_next_review() {
         _ => None,
     })
     .await;
+    // The reset's `CardUpdated` lands while `BackToStart` still holds the card's
+    // in-flight claim; a `Start` sent before the claim releases is dropped as a
+    // duplicate click. Wait for the release (its `CardBusy` = false).
+    wait_for(&mut rx, |e| match &e.kind {
+        ExecutorEventKind::CardBusy { busy: false } if e.card_id == card_id => Some(()),
+        _ => None,
+    })
+    .await;
     assert_eq!(
         store.get_plan(card_id).unwrap(),
         None,

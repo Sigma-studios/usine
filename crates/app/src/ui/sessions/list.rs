@@ -136,9 +136,13 @@ pub(crate) fn SessionList() -> Element {
     let sessions: Vec<Session> = state.sessions.read().values().cloned().collect();
     let archived_count = sessions.iter().filter(|s| s.archived).count();
     let empty = sessions.iter().all(|s| s.archived);
+    // The signal can stay `true` after the last archived session is deleted
+    // (the toggle is then disabled); derive the effective flag so the empty
+    // state shows and the section doesn't reappear on the next archive.
+    let showing_archived = show_archived() && archived_count > 0;
     let groups: Vec<(Section, Vec<Session>)> = grouped(sessions)
         .into_iter()
-        .filter(|(sec, _)| *sec != Section::Archived || show_archived())
+        .filter(|(sec, _)| *sec != Section::Archived || showing_archived)
         .collect();
     let selected = *state.selected_session.read();
     let now = usine_core::now_millis();
@@ -150,12 +154,18 @@ pub(crate) fn SessionList() -> Element {
                 h2 { "Sessions" }
                 span { class: "hint", "One-off agent chats in any folder. You're notified when one finishes or asks." }
                 div { class: "spacer" }
-                if archived_count > 0 {
-                    button {
-                        class: "btn subtle",
-                        onclick: move |_| show_archived.toggle(),
-                        if show_archived() { "Hide archived" } else { "Archived ({archived_count})" }
-                    }
+                button {
+                    class: "btn subtle",
+                    disabled: archived_count == 0,
+                    title: if archived_count == 0 {
+                        "Nothing archived yet — archived sessions keep their conversation"
+                    } else if showing_archived {
+                        "Hide archived sessions"
+                    } else {
+                        "Show archived sessions"
+                    },
+                    onclick: move |_| show_archived.set(!showing_archived),
+                    if showing_archived { "Hide archived" } else { "Archived ({archived_count})" }
                 }
                 button {
                     class: "btn primary",
@@ -164,7 +174,7 @@ pub(crate) fn SessionList() -> Element {
                     "New session"
                 }
             }
-            if empty && !show_archived() {
+            if empty && !showing_archived {
                 div { class: "sessions-empty",
                     p { "No sessions yet." }
                     p { class: "hint",
@@ -279,7 +289,7 @@ fn SessionRow(session: Session, active: bool, when: String, folder: String) -> E
                 }
                 button {
                     class: "proj-action",
-                    title: if archived { "Unarchive" } else { "Archive" },
+                    title: if archived { "Unarchive" } else { "Archive — keeps the conversation; message it later to pick it back up" },
                     "aria-label": if archived { "Unarchive" } else { "Archive" },
                     disabled: running,
                     onclick: move |e| {
@@ -300,33 +310,37 @@ fn SessionRow(session: Session, active: bool, when: String, folder: String) -> E
                         line { x1: "10", y1: "12", x2: "14", y2: "12" }
                     }
                 }
-                button {
-                    class: "proj-trash",
-                    title: "Delete session",
-                    "aria-label": "Delete session",
-                    onclick: move |e| {
-                        e.stop_propagation();
-                        request_confirm(ConfirmRequest {
-                            title: "Delete session".into(),
-                            message: format!(
-                                "Delete “{title}” and its conversation from Usine? The folder and its files are not touched."
-                            ),
-                            confirm_label: "Delete".into(),
-                            danger: true,
-                            action: ConfirmAction::Send(ExecutorCommand::DeleteSession { session_id: id }),
-                        });
-                    },
-                    svg {
-                        width: "13",
-                        height: "13",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        polyline { points: "3 6 5 6 21 6" }
-                        path { d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }
+                // Only archived sessions can be erased: closing a live one
+                // archives it, so no single click destroys a conversation.
+                if archived {
+                    button {
+                        class: "proj-trash",
+                        title: "Delete permanently",
+                        "aria-label": "Delete permanently",
+                        onclick: move |e| {
+                            e.stop_propagation();
+                            request_confirm(ConfirmRequest {
+                                title: "Delete permanently".into(),
+                                message: format!(
+                                    "Permanently delete “{title}” and its conversation? This can't be undone. The folder and its files are not touched."
+                                ),
+                                confirm_label: "Delete".into(),
+                                danger: true,
+                                action: ConfirmAction::Send(ExecutorCommand::DeleteSession { session_id: id }),
+                            });
+                        },
+                        svg {
+                            width: "13",
+                            height: "13",
+                            view_box: "0 0 24 24",
+                            fill: "none",
+                            stroke: "currentColor",
+                            stroke_width: "2",
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            polyline { points: "3 6 5 6 21 6" }
+                            path { d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }
+                        }
                     }
                 }
             }
