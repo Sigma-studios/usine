@@ -183,7 +183,7 @@ pub fn ConfirmHost() -> Element {
                                 ConfirmAction::DeleteProject(id) => state.delete_project(id),
                                 ConfirmAction::PublishReview(cmd) => {
                                     state.send(cmd);
-                                    super::finish_review_validation();
+                                    super::close_review_validation();
                                 }
                                 ConfirmAction::BlockCard(id) => {
                                     state.send(ExecutorCommand::SetBlocked {

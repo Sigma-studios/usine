@@ -15,7 +15,7 @@ mod icons;
 mod newcard;
 mod resize;
 mod reviewboard;
-mod reviewdraft;
+pub(crate) mod reviewdraft;
 mod search;
 pub(crate) mod sessions;
 mod settings;
@@ -159,8 +159,11 @@ fn severity_breakdown(drafts: &[DraftComment]) -> String {
 /// Create PR and Merge. The dialog states exactly what will be sent, because the
 /// verdict (approve vs. request changes) matters as much as the comment count.
 ///
-/// On confirm the shared draft buffer is cleared and the diff viewer closed, so
-/// neither surface is left editing a review that has already been submitted.
+/// On confirm the diff viewer is closed. The shared draft buffer is *kept*: the
+/// review stays `AwaitingValidation` until the upload finishes, during which the
+/// panel shows the submitted values locked ("Publishing…"), and a failed publish
+/// leaves them in place to retry. It's dropped once the status moves on
+/// (`AppState`'s `ReviewTaskUpdated` handler → `reviewdraft::clear_for`).
 fn confirm_publish_review(
     state: AppState,
     review_id: Uuid,
@@ -185,7 +188,7 @@ fn confirm_publish_review(
     };
     if crate::state::demo_mode() {
         state.send(cmd);
-        finish_review_validation();
+        close_review_validation();
         return;
     }
     let host = state
@@ -246,7 +249,7 @@ fn confirm_publish_and_fix_review(
     };
     if crate::state::demo_mode() {
         state.send(cmd);
-        finish_review_validation();
+        close_review_validation();
         return;
     }
     request_confirm(ConfirmRequest {
@@ -256,7 +259,8 @@ fn confirm_publish_and_fix_review(
             event.label()
         ),
         confirm_label: "Publish & fix".into(),
-        // Same buffer teardown as a plain publish: the review is posted either way.
+        // Same handling as a plain publish: close the diff viewer, keep the
+        // edits until the review leaves `AwaitingValidation`.
         action: ConfirmAction::PublishReview(cmd),
         danger: false,
     });
@@ -318,10 +322,9 @@ pub(crate) fn confirm_approve_review(state: AppState, review_id: Uuid, pr_number
     );
 }
 
-/// Tear down both validation surfaces once a review has been submitted: drop the
-/// edit buffer and close the diff viewer if it's the one that was open on it.
-pub(crate) fn finish_review_validation() {
-    reviewdraft::clear();
+/// Close the diff viewer once a review has been submitted. The edit buffer is
+/// left alone — see `confirm_publish_review` for why and when it's dropped.
+pub(crate) fn close_review_validation() {
     diffdialog::dismiss_dialog();
 }
 

@@ -643,12 +643,24 @@ impl AppState {
                 if rebased {
                     self.forget_diff(task.id);
                 }
-                let mut rt = self.review_tasks;
-                let mut map = rt.write();
-                let list = map.entry(task.project_id).or_default();
-                match list.iter_mut().find(|t| t.id == task.id) {
-                    Some(existing) => *existing = task,
-                    None => list.push(task),
+                let id = task.id;
+                let validating = matches!(task.status, ReviewStatus::AwaitingValidation { .. });
+                {
+                    let mut rt = self.review_tasks;
+                    let mut map = rt.write();
+                    let list = map.entry(task.project_id).or_default();
+                    match list.iter_mut().find(|t| t.id == task.id) {
+                        Some(existing) => *existing = task,
+                        None => list.push(task),
+                    }
+                }
+                // The validation edits live until the review actually leaves
+                // `AwaitingValidation` (published, publish & fix, re-review) —
+                // not when Publish is clicked: until then the panel is still on
+                // screen and would reseed from the agent's drafts, and a failed
+                // publish must keep the user's edits for a retry.
+                if !validating {
+                    crate::ui::reviewdraft::clear_for(id);
                 }
             }
             ExecutorEventKind::RecapUpdated { recap } => {

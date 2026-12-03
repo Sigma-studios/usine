@@ -7,8 +7,12 @@
 //! body edited in the panel has to be what the diff shows.
 //!
 //! It's seeded from the task's `AwaitingValidation` payload the first time that
-//! review is rendered and dropped when the review changes or is published, so
-//! one review's edits can never leak into the next.
+//! review is rendered and dropped when the review changes or leaves
+//! `AwaitingValidation` (see `clear_for`), so one review's edits can never leak
+//! into the next. It is deliberately *not* dropped when Publish is clicked: the
+//! review stays awaiting validation until the upload finishes, and clearing
+//! early would make the panel reseed (and show) the agent's original drafts
+//! meanwhile — and lose the edits outright if the publish fails.
 //!
 //! It's persisted alongside the draft store (`drafts::snapshot`/`load`): every
 //! change bumps the shared revision, and a restored buffer is kept only while
@@ -78,11 +82,30 @@ pub(crate) fn edits_for(review_id: Uuid) -> Option<DraftEdits> {
     DRAFTS.read().clone().filter(|d| d.review_id == review_id)
 }
 
-/// Drop the buffer (after publishing or dismissing).
-pub(crate) fn clear() {
-    if DRAFTS.peek().is_some() {
-        *DRAFTS.write() = None;
+/// Drop the buffer if it belongs to `review_id` — called once that review has
+/// left `AwaitingValidation`. Another review's buffer is left alone.
+pub(crate) fn clear_for(review_id: Uuid) {
+    // Peek first: this runs on every review update, and an unconditional
+    // `write()` would re-render every subscriber each time.
+    if !owned_by(&DRAFTS.peek(), review_id) {
+        return;
+    }
+    if take_if_owned(&mut DRAFTS.write(), review_id) {
         super::drafts::bump();
+    }
+}
+
+fn owned_by(slot: &Option<DraftEdits>, review_id: Uuid) -> bool {
+    slot.as_ref().is_some_and(|d| d.review_id == review_id)
+}
+
+/// Empty `slot` if it holds `review_id`'s buffer; whether it did.
+fn take_if_owned(slot: &mut Option<DraftEdits>, review_id: Uuid) -> bool {
+    if owned_by(slot, review_id) {
+        *slot = None;
+        true
+    } else {
+        false
     }
 }
 
@@ -200,6 +223,27 @@ mod tests {
             severity: String::new(),
             selected,
         }
+    }
+
+    fn edits(review_id: Uuid) -> DraftEdits {
+        DraftEdits {
+            review_id,
+            origin: vec![comment(true)],
+            comments: vec![comment(false)],
+            summary: "edited".into(),
+            verdict: ReviewEvent::Comment,
+        }
+    }
+
+    #[test]
+    fn clear_only_drops_the_owning_review() {
+        let mine = Uuid::new_v4();
+        let mut slot = Some(edits(mine));
+        assert!(!take_if_owned(&mut slot, Uuid::new_v4()));
+        assert!(slot.is_some(), "another review's buffer is kept");
+        assert!(take_if_owned(&mut slot, mine));
+        assert!(slot.is_none());
+        assert!(!take_if_owned(&mut slot, mine));
     }
 
     #[test]

@@ -123,6 +123,17 @@ pub(crate) fn open_review_diff_at(review_id: Uuid, comment_index: usize) {
     });
 }
 
+/// Whether the dialog is showing a review whose publish is in flight. Publishing
+/// is an exclusive command, so the review stays busy until its status update
+/// lands; until then the drafts on screen are the ones being posted and must not
+/// be edited (the detail panel locks its copy the same way).
+fn review_publishing(state: AppState) -> bool {
+    match DIFF_DIALOG.read().as_ref().map(|r| r.target) {
+        Some(DiffTarget::Review(id)) => state.busy.read().contains(&id),
+        _ => false,
+    }
+}
+
 /// The command that recomputes the open dialog's diff, when it is showing `id`.
 /// Read without subscribing: it is called from the event loop, not a component.
 pub(crate) fn recompute_if_showing(id: Uuid) -> Option<ExecutorCommand> {
@@ -943,6 +954,9 @@ fn open_diff_file(source: OpenSource) {
 /// place. Edits go to the shared buffer, so the detail panel's list sees them.
 #[component]
 fn InlineComment(index: usize, comment: DraftComment) -> Element {
+    let state = use_context::<AppState>();
+    // `inert` with any value — even "false" — locks, so only emit it when locked.
+    let inert = review_publishing(state).then_some("");
     let sev = comment.severity.clone();
     let checked = comment.selected;
     let row_class = if checked {
@@ -957,6 +971,7 @@ fn InlineComment(index: usize, comment: DraftComment) -> Element {
         div {
             class: "{row_class}",
             id: reviewdraft::anchor_id(index),
+            "inert": inert,
             // The diff line above is not interactive, but the file header is —
             // don't let a click inside the comment collapse the file.
             onclick: move |e| e.stop_propagation(),
@@ -1021,10 +1036,12 @@ fn ValidateBar(review_id: Uuid) -> Element {
     let verdict = edits.verdict;
     let comments = edits.comments.clone();
     let summary = edits.summary.clone();
+    let publishing = review_publishing(state);
+    let inert = publishing.then_some("");
 
     rsx! {
         div { class: "review-validate-bar",
-            div { class: "review-validate-summary",
+            div { class: "review-validate-summary", "inert": inert,
                 label { class: "review-validate-label", "Review summary" }
                 // Uncontrolled (see `ui/textfield.rs`): the review panel edits
                 // the same `reviewdraft` summary while this bar is mounted.
@@ -1042,7 +1059,7 @@ fn ValidateBar(review_id: Uuid) -> Element {
                     }
                 }
             }
-            div { class: "review-validate-actions",
+            div { class: "review-validate-actions", "inert": inert,
                 Dropdown {
                     aria_label: "Review verdict".to_string(),
                     value: event_value(verdict).to_string(),
@@ -1054,6 +1071,7 @@ fn ValidateBar(review_id: Uuid) -> Element {
                 }
                 button {
                     class: "btn primary",
+                    disabled: publishing,
                     onclick: move |_| {
                         super::confirm_publish_review(
                             state,
@@ -1063,7 +1081,12 @@ fn ValidateBar(review_id: Uuid) -> Element {
                             summary.clone(),
                         );
                     },
-                    "{publish_label}"
+                    if publishing {
+                        span { class: "spinner" }
+                        " Publishing…"
+                    } else {
+                        "{publish_label}"
+                    }
                 }
             }
         }

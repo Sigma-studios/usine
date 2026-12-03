@@ -37,6 +37,7 @@ pub fn ReviewDetail() -> Element {
             let cost = task.cost;
             let status_key = status_discriminant(&task.status);
             let url = task.url.clone();
+            let busy = state.busy.read().contains(&id);
 
             rsx! {
                 div { class: "detail",
@@ -59,6 +60,9 @@ pub fn ReviewDetail() -> Element {
                             }
                         }
                         div { class: "card-meta",
+                            if busy {
+                                span { class: "spinner" }
+                            }
                             span { class: "badge", "{project}" }
                             a {
                                 class: "badge pr-link",
@@ -350,6 +354,14 @@ fn DraftSelection(
     let Some(edits) = edits else {
         return rsx! {};
     };
+    // Publishing is an exclusive executor command, so the review is busy from the
+    // moment it's sent until its status update lands (busy is released after it).
+    // The buffer outlives the click on purpose — see `reviewdraft` — so this is
+    // what keeps the submitted values on screen, locked, while they upload.
+    let publishing = state.busy.read().contains(&review_id);
+    // `inert` locks the fields (custom dropdowns included), but any value of the
+    // attribute — even "false" — would, so it's only emitted while publishing.
+    let inert = publishing.then_some("");
 
     // A summary-only review is a legitimate outcome, so the button stays live
     // with nothing checked — it just says what it will actually post.
@@ -370,7 +382,9 @@ fn DraftSelection(
     });
 
     rsx! {
-        div { class: "section", "data-submit-scope": "1",
+        div {
+            class: if publishing { "section is-busy" } else { "section" },
+            "data-submit-scope": "1",
             div { class: "row",
                 h3 { "Drafted comments" }
                 span { class: "badge", "{checked_count}/{edits.comments.len()}" }
@@ -386,68 +400,70 @@ fn DraftSelection(
             if edits.comments.is_empty() {
                 div { class: "hint", "No inline comments — publish a summary-only review below." }
             }
-            for (i, d) in edits.comments.iter().enumerate() {
-                {
-                    let checked = d.selected;
-                    let loc = match d.line {
-                        Some(l) => format!("{}:{}", d.path, l),
-                        None => d.path.clone(),
-                    };
-                    // The maintainer's rating, editable — it is published with the comment.
-                    let sev = d.severity.clone();
-                    let body_text = d.body.clone();
-                    let rows = fallback_rows(&body_text);
-                    rsx! {
-                        div { key: "{i}", class: "comment",
-                            input {
-                                r#type: "checkbox",
-                                checked,
-                                onchange: move |_| reviewdraft::toggle(i),
-                            }
-                            div { class: "comment-main",
-                                // Open by default — the comment is the thing being
-                                // reviewed. Collapsing leaves its severity and location
-                                // visible so a long list stays scannable.
-                                details { class: "draft", open: true,
-                                    summary {
-                                        // `summary` toggles the `details` on click; changing
-                                        // the level shouldn't also collapse the row. The
-                                        // toggle is the summary's default action, so it
-                                        // takes `prevent_default` as well as stopping the
-                                        // bubble.
-                                        div {
-                                            onclick: move |e| {
-                                                e.stop_propagation();
-                                                e.prevent_default();
-                                            },
-                                            SeverityPicker {
-                                                severity: sev.clone(),
-                                                on_change: move |s| reviewdraft::set_severity(i, s),
+            div { class: "draft-list", "inert": inert,
+                for (i, d) in edits.comments.iter().enumerate() {
+                    {
+                        let checked = d.selected;
+                        let loc = match d.line {
+                            Some(l) => format!("{}:{}", d.path, l),
+                            None => d.path.clone(),
+                        };
+                        // The maintainer's rating, editable — it is published with the comment.
+                        let sev = d.severity.clone();
+                        let body_text = d.body.clone();
+                        let rows = fallback_rows(&body_text);
+                        rsx! {
+                            div { key: "{i}", class: "comment",
+                                input {
+                                    r#type: "checkbox",
+                                    checked,
+                                    onchange: move |_| reviewdraft::toggle(i),
+                                }
+                                div { class: "comment-main",
+                                    // Open by default — the comment is the thing being
+                                    // reviewed. Collapsing leaves its severity and location
+                                    // visible so a long list stays scannable.
+                                    details { class: "draft", open: true,
+                                        summary {
+                                            // `summary` toggles the `details` on click; changing
+                                            // the level shouldn't also collapse the row. The
+                                            // toggle is the summary's default action, so it
+                                            // takes `prevent_default` as well as stopping the
+                                            // bubble.
+                                            div {
+                                                onclick: move |e| {
+                                                    e.stop_propagation();
+                                                    e.prevent_default();
+                                                },
+                                                SeverityPicker {
+                                                    severity: sev.clone(),
+                                                    on_change: move |s| reviewdraft::set_severity(i, s),
+                                                }
+                                            }
+                                            span { class: "path", "{loc}" }
+                                            button {
+                                                class: "draft-jump",
+                                                title: "Show this comment in the diff",
+                                                "aria-label": "Show this comment in the diff",
+                                                // `summary` toggles the `details` on click;
+                                                // jumping shouldn't also collapse the row.
+                                                onclick: move |e| {
+                                                    e.stop_propagation();
+                                                    e.prevent_default();
+                                                    open_review_diff_at(review_id, i);
+                                                },
+                                                "jump ↗"
                                             }
                                         }
-                                        span { class: "path", "{loc}" }
-                                        button {
-                                            class: "draft-jump",
-                                            title: "Show this comment in the diff",
-                                            "aria-label": "Show this comment in the diff",
-                                            // `summary` toggles the `details` on click;
-                                            // jumping shouldn't also collapse the row.
-                                            onclick: move |e| {
-                                                e.stop_propagation();
-                                                e.prevent_default();
-                                                open_review_diff_at(review_id, i);
-                                            },
-                                            "jump ↗"
-                                        }
+                                        ReviewCommentEdit { index: i, body: body_text.clone(), rows }
                                     }
-                                    ReviewCommentEdit { index: i, body: body_text.clone(), rows }
                                 }
                             }
                         }
                     }
                 }
             }
-            div { class: "field",
+            div { class: "field", "inert": inert,
                 label { "Overall summary" }
                 // Uncontrolled (see `ui/textfield.rs`): the diff dialog's publish
                 // bar edits the same `reviewdraft` summary while this panel stays
@@ -465,7 +481,7 @@ fn DraftSelection(
                     }
                 }
             }
-            div { class: "field",
+            div { class: "field", "inert": inert,
                 label { "Verdict" }
                 Dropdown {
                     value: event_value(verdict).to_string(),
@@ -480,6 +496,10 @@ fn DraftSelection(
                 button {
                     class: "btn primary",
                     "data-submit": "1",
+                    // `disabled`, not just `.is-busy`'s pointer-events: keyboard
+                    // focus and the ⌘↩ submit shortcut (which bails on
+                    // `btn.disabled`) must not reach these either.
+                    disabled: publishing,
                     title: format!("{publish_label} ({})", crate::ui::shortcuts::submit_hint()),
                     onclick: move |_| {
                         crate::ui::confirm_publish_review(
@@ -490,11 +510,17 @@ fn DraftSelection(
                             summary_for_publish.clone(),
                         );
                     },
-                    "{publish_label}"
+                    if publishing {
+                        span { class: "spinner" }
+                        " Publishing…"
+                    } else {
+                        "{publish_label}"
+                    }
                 }
                 if checked_count > 0 {
                     button {
                         class: "btn",
+                        disabled: publishing,
                         title: "Post the review saying you'll fix these yourself, then have an agent do it",
                         onclick: move |_| {
                             crate::ui::confirm_publish_and_fix_review(
@@ -510,6 +536,7 @@ fn DraftSelection(
                 }
                 button {
                     class: "btn subtle",
+                    disabled: publishing,
                     title: "Discard this review",
                     onclick: move |_| crate::ui::confirm_discard_review(review_id),
                     "Discard"
