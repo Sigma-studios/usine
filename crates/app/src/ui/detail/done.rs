@@ -11,9 +11,12 @@ use super::{FixOutcomes, HandoffPanel, PrLink};
 use crate::state::AppState;
 use crate::ui::widgets::ArtifactText;
 
-/// The outcome of a merged card: where the work landed, and what the run said
-/// about it. Rendered only for a card that has a PR — a card marked done without
-/// one (an investigation, say) has nothing to show here and keeps its old panel.
+/// The outcome of a finished card: where the work landed, and what the run said
+/// about it. A card reaches Done without a PR too — a local "Merge into <base>"
+/// or an early "Mark done" — and its hand-off is just as worth reading, so the
+/// artifacts render for every Done card. Without a PR there's no record of a
+/// merge (a local merge and "Mark done" look the same), so only the branch is
+/// shown; a card with no PR, no branch and no artifacts renders nothing.
 #[component]
 pub(super) fn DonePanel(card: Card) -> Element {
     let state = use_context::<AppState>();
@@ -37,8 +40,13 @@ pub(super) fn DonePanel(card: Card) -> Element {
                     div { class: "wt-path", "{branch}" }
                 }
             }
-            OutcomeArtifacts { card_id: card.id }
+        } else if let Some(branch) = branch {
+            div { class: "section",
+                h3 { "Outcome" }
+                div { class: "wt-path", "{branch}" }
+            }
         }
+        OutcomeArtifacts { card_id: card.id }
     }
 }
 
