@@ -93,6 +93,14 @@ fn main() {
     if let Some(icon) = load_window_icon() {
         window = window.with_window_icon(Some(icon));
     }
+    // On Wayland, tao gives every window its own stock GTK header bar (light
+    // Adwaita, its own buttons), whatever the compositor prefers. Without
+    // decorations GTK hides it, and the compositor's frame is all there is.
+    // Under X11 the desktop draws the frame, so it stays decorated there.
+    #[cfg(target_os = "linux")]
+    if gtk_on_wayland() {
+        window = window.with_decorations(false);
+    }
     // Close requests are confirmed in-app while work is running — see the
     // CloseRequested handler in `App`.
     let cfg = Config::new()
@@ -365,6 +373,16 @@ pub(crate) fn spawn_detached(
 
 #[cfg(not(unix))]
 fn detach_from_terminal() {}
+
+/// Whether GTK will open its windows on Wayland: GDK_BACKEND unset or
+/// naming wayland first, and a Wayland display to open.
+#[cfg(target_os = "linux")]
+fn gtk_on_wayland() -> bool {
+    let backend = std::env::var("GDK_BACKEND").unwrap_or_default();
+    let wayland_first =
+        backend.is_empty() || backend == "*" || backend.split(',').next() == Some("wayland");
+    wayland_first && std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
 
 /// Decode the embedded filled logo into a taskbar/window icon (Windows/Linux;
 /// macOS ignores the window icon — the dock icon is set separately at startup).
