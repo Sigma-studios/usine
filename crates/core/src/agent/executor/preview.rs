@@ -55,7 +55,22 @@ pub(super) const PREVIEW_EXCLUDES: &[&str] = &[
     crate::agent::testing::PREVIEW_REQUEST_FILE,
     crate::agent::testing::SCENARIO_FILE,
     ".wt-offset",
+    PREVIEW_SETUP_MARKER,
 ];
+
+/// Dropped in a worktree as a preview launch starts (before its setup script
+/// or, with none, its run script), and
+/// removed once a teardown succeeds: "this worktree may hold infra a teardown
+/// must take down". PR-review worktrees only run the teardown script when it
+/// (or a live preview) is present — most reviews never start a preview, and a
+/// teardown script can be far from free (one that re-execs itself inside
+/// `nix develop` rebuilds the PR's dev shell just to stop a DB that never ran).
+pub(super) const PREVIEW_SETUP_MARKER: &str = ".usine-preview-setup";
+
+/// Upper bound on a teardown script. It runs inline on paths that must not
+/// hang — publishing a review, the review poll's retire step, a card's park —
+/// so past this it is killed (whole process tree) and reported as failed.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Where [`write_preview_info`] stages the info file before renaming it in.
 const PREVIEW_INFO_STAGING: &str = ".usine-preview.json.tmp";
@@ -193,16 +208,26 @@ impl Executor {
         result
     }
 
-    /// Stop a PR preview: the same kill + teardown a card's preview gets.
+    /// Stop a PR preview: the same kill + teardown a card's preview gets —
+    /// except the teardown script only runs when a preview actually ran here
+    /// (a live handle, or the setup marker left in the worktree). Review
+    /// worktrees usually never start one, and every publish, dismiss and
+    /// retire comes through here.
     pub(super) async fn stop_review_preview(&self, review_id: Uuid) -> Result<()> {
-        self.kill_preview(review_id).await;
+        let had_preview = self.kill_preview(review_id).await;
         let task = self.store.get_review_task(review_id)?;
         if let Some(wt) = task.worktree_path.as_deref() {
             clear_preview_info(wt);
         }
-        if let Ok(project) = self.store.get_project(task.project_id) {
-            self.teardown_preview(review_id, &project.config, task.worktree_path.as_deref())
-                .await;
+        let ran_setup = task
+            .worktree_path
+            .as_deref()
+            .is_some_and(|wt| wt.join(PREVIEW_SETUP_MARKER).exists());
+        if had_preview || ran_setup {
+            if let Ok(project) = self.store.get_project(task.project_id) {
+                self.teardown_preview(review_id, &project.config, task.worktree_path.as_deref())
+                    .await;
+            }
         }
         self.emit_preview(review_id, PreviewStatus::Stopped, Vec::new());
         Ok(())
@@ -300,6 +325,13 @@ impl Executor {
         // is being retried right now.
         clear_preview_info(worktree);
 
+        // From here on the worktree may hold infra a teardown must take down —
+        // a setup that dies half-way (DB up, deps not), or a run script with no
+        // setup script that starts its own stack. Marked before anything runs,
+        // and excluded first so the marker can't be swept into a commit.
+        crate::infra::git::ensure_excluded(worktree, PREVIEW_EXCLUDES).await;
+        let _ = std::fs::write(worktree.join(PREVIEW_SETUP_MARKER), b"");
+
         // 1. Setup (deps, isolated DB, per-worktree ports). Its output streams
         //    live to the UI (not persisted — it can be voluminous). The setup
         //    child is registered on the claimed slot *while it runs*, so a hung
@@ -376,6 +408,10 @@ impl Executor {
     /// Run the project's teardown script (e.g. drop the isolated Docker DB) for
     /// whatever entity owns `worktree`. Best-effort: a teardown failure must never
     /// block stopping a preview.
+    ///
+    /// Clears [`PREVIEW_SETUP_MARKER`] once nothing is left to tear down (the
+    /// script succeeded, or there is none); a failed teardown keeps it so a
+    /// later stop tries again.
     async fn teardown_preview(&self, id: Uuid, config: &ProjectConfig, worktree: Option<&Path>) {
         let Some(worktree) = worktree else { return };
         if let Some(cmd) = resolve_script(
@@ -386,8 +422,10 @@ impl Executor {
             self.progress(id, "Tearing down the preview…");
             if let Err(e) = self.run_blocking_script(id, worktree, &cmd).await {
                 self.progress(id, &format!("⚠ {e}"));
+                return;
             }
         }
+        let _ = std::fs::remove_file(worktree.join(PREVIEW_SETUP_MARKER));
     }
 
     /// Open a card's working directory in the user's configured terminal or
@@ -774,11 +812,15 @@ impl Executor {
     /// only reserved (no pid yet) has no process to kill — removing it is
     /// enough: the launching task notices its claim is gone at the next
     /// registration checkpoint and reaps whatever it spawned meanwhile.
-    async fn kill_preview(&self, card_id: Uuid) {
+    ///
+    /// Returns whether a slot was present at all (running or still setting up).
+    async fn kill_preview(&self, card_id: Uuid) -> bool {
         let handle = lock(&self.previews).remove(&card_id);
+        let present = handle.is_some();
         if let Some(PreviewHandle { pid: Some(pid), .. }) = handle {
             kill_group(pid).await;
         }
+        present
     }
 
     /// Run the preview's setup script, registering it on the caller's claimed
@@ -837,24 +879,38 @@ impl Executor {
         }
     }
 
-    /// Run a script to completion in the worktree, streaming its output live to
-    /// the UI. Errors on a non-zero exit.
+    /// Run a teardown script to completion in the worktree, streaming its output
+    /// live to the UI. Errors on a non-zero exit — or after [`TEARDOWN_TIMEOUT`],
+    /// once the script's whole process tree has been killed: its callers
+    /// (publish, dismiss, the review poll, a card's park) wait on it inline.
     async fn run_blocking_script(&self, card_id: Uuid, worktree: &Path, cmd: &str) -> Result<()> {
-        let mut child = Command::new("sh")
+        let mut command = Command::new("sh");
+        command
             .arg("-lc")
             .arg(cmd)
             .current_dir(worktree)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Own process group so a timeout can reap the script's whole tree.
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command
             .spawn()
             .map_err(|e| CoreError::other(format!("failed to run `{cmd}`: {e}")))?;
         let tail = OutputTail::shared(FAILURE_TAIL_LINES, FAILURE_TAIL_BYTES);
         let readers = self.capture_output(card_id, &mut child, &tail);
-        let status = child
-            .wait()
+        let Some(status) = wait_or_kill(&mut child, TEARDOWN_TIMEOUT)
             .await
-            .map_err(|e| CoreError::other(format!("`{cmd}` failed to run: {e}")))?;
+            .map_err(|e| CoreError::other(format!("`{cmd}` failed to run: {e}")))?
+        else {
+            drain(readers).await;
+            let tail = lock(&tail).render();
+            let mins = TEARDOWN_TIMEOUT.as_secs() / 60;
+            return Err(CoreError::other(format!(
+                "Preview teardown timed out after {mins} min (`{cmd}`) — killed.\n{tail}"
+            )));
+        };
         if !status.success() {
             drain(readers).await;
             let tail = lock(&tail).render();
@@ -971,6 +1027,25 @@ pub(super) fn run_command(config: &ProjectConfig) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// Wait for `child` (a process-group leader) for at most `timeout`. Past it,
+/// kill its whole process tree, reap it, and return `None`.
+async fn wait_or_kill(
+    child: &mut Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => status.map(Some),
+        Err(_) => {
+            if let Some(pid) = child.id() {
+                kill_group(pid).await;
+            }
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Ok(None)
+        }
+    }
 }
 
 /// The error for a preview process (`what`: "Preview setup", "The app", …)
@@ -1223,6 +1298,62 @@ fn resolve_within(dir: &Path, path: &str) -> Option<PathBuf> {
         }
     }
     out.exists().then_some(out)
+}
+
+#[cfg(all(test, unix))]
+mod teardown_timeout_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_hung_script_is_killed_with_its_children() {
+        let dir = std::env::temp_dir().join(format!("usine-teardown-timeout-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("child.pid");
+        // A grandchild like `nix develop`'s builds: `sleep` in the background,
+        // its pid recorded, the shell blocked on it.
+        let script = format!("sleep 60 & echo $! > '{}'; wait", pidfile.display());
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(&script);
+        command.process_group(0);
+        let mut child = command.spawn().unwrap();
+
+        let started = std::time::Instant::now();
+        let out = wait_or_kill(&mut child, Duration::from_secs(1)).await.unwrap();
+        assert!(out.is_none(), "a hung script must time out");
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
+        // Orphaned, it is reaped by init — give that a moment.
+        let alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        for _ in 0..20 {
+            if !alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!alive(), "the script's sleep {pid} must be killed too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_quick_script_returns_its_status() {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("exit 3");
+        command.process_group(0);
+        let mut child = command.spawn().unwrap();
+        let status = wait_or_kill(&mut child, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .expect("finished in time");
+        assert_eq!(status.code(), Some(3));
+    }
 }
 
 #[cfg(test)]

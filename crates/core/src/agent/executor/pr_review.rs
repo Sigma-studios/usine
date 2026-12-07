@@ -920,17 +920,15 @@ impl Executor {
             .submit_drafts(&task, &project, selected, event, &body, reviewed)
             .await?;
 
-        if let Some(wt) = task.worktree_path.clone() {
-            // A preview started from this PR holds processes (and often a Docker
-            // stack) inside the worktree; removing the directory out from under it
-            // is the "Directory not empty" failure mode. Stop it first.
-            let _ = self.stop_review_preview(review_id).await;
-            let _ = self.git.remove_worktree(&project.path, &wt).await;
-            let _ = std::fs::remove_dir_all(&wt);
-        }
+        // The review is on the forge now: settle the task as Reviewed *before*
+        // any cleanup. The cleanup below runs the project's teardown script,
+        // which can take minutes (a `nix develop` rebuilding a bumped dev
+        // shell); until the status moves, the task would keep its attention
+        // badge — and an app quit or crash meanwhile would bring it back as
+        // `AwaitingValidation` with Publish clickable, a duplicate review one
+        // click away. Nothing after the POST may leave Publish offered.
         let updated = self.store.mutate_review_task(review_id, |t| {
             t.status = ReviewStatus::Reviewed;
-            t.worktree_path = None;
             t.updated_at = now_millis();
             Ok(())
         })?;
@@ -953,6 +951,23 @@ impl Executor {
         let _ =
             self.evt_tx
                 .unbounded_send(ExecutorEvent::toast(Uuid::nil(), Severity::Success, toast));
+
+        if let Some(wt) = task.worktree_path.clone() {
+            // A preview started from this PR holds processes (and often a Docker
+            // stack) inside the worktree; removing the directory out from under it
+            // is the "Directory not empty" failure mode. Stop it first.
+            let _ = self.stop_review_preview(review_id).await;
+            let _ = self.git.remove_worktree(&project.path, &wt).await;
+            let _ = std::fs::remove_dir_all(&wt);
+            let updated = self.store.mutate_review_task(review_id, |t| {
+                t.worktree_path = None;
+                t.updated_at = now_millis();
+                Ok(())
+            })?;
+            let _ = self
+                .evt_tx
+                .unbounded_send(ExecutorEvent::review_task_updated(updated));
+        }
         Ok(())
     }
 
