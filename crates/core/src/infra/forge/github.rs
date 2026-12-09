@@ -9,7 +9,9 @@
 //! The argv builders and response parsers are pure and unit-tested; only
 //! [`GhForge`] and the `run_gh*` helpers touch a process.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -502,7 +504,8 @@ pub fn review_prs_args(scope: &ReviewScope) -> Vec<String> {
         // listing so the board can show intent and CI state without an extra
         // round-trip per PR.
         "--json".into(),
-        "number,title,author,headRefName,baseRefName,url,body,statusCheckRollup,mergeable".into(),
+        "number,title,author,headRefName,baseRefName,url,body,statusCheckRollup,mergeable,createdAt"
+            .into(),
         "--search".into(),
         search,
     ]
@@ -612,6 +615,10 @@ pub fn parse_review_prs(value: &Value, drop_bots: bool) -> Vec<PrSummary> {
                 .and_then(Value::as_str)
                 .map(parse_mergeable)
                 .unwrap_or_default(),
+            created_at: p
+                .get("createdAt")
+                .and_then(Value::as_str)
+                .and_then(iso_millis),
         })
         .filter(|p| p.number != 0)
         .collect()
@@ -943,6 +950,60 @@ pub fn resolve_thread_args(thread_id: &str) -> Vec<String> {
     ]
 }
 
+/// GraphQL for when a PR first became ready for review: its creation time,
+/// its first `ReadyForReviewEvent` (present only if it was ever a draft) and
+/// its first `ConvertToDraftEvent` (to tell "opened as a draft" from "opened
+/// ready, sent back to draft later").
+const READY_AT_QUERY: &str = "query($owner:String!,$repo:String!,$number:Int!){\
+repository(owner:$owner,name:$repo){pullRequest(number:$number){createdAt \
+ready:timelineItems(itemTypes:[READY_FOR_REVIEW_EVENT],first:1){nodes{... on ReadyForReviewEvent{createdAt}}} \
+draft:timelineItems(itemTypes:[CONVERT_TO_DRAFT_EVENT],first:1){nodes{... on ConvertToDraftEvent{createdAt}}}}}}";
+
+/// `gh` args for the first-ready lookup ([`READY_AT_QUERY`]).
+pub fn ready_at_query_args(owner: &str, repo: &str, pr_number: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={READY_AT_QUERY}"),
+        "-f".into(),
+        format!("owner={owner}"),
+        "-f".into(),
+        format!("repo={repo}"),
+        "-F".into(),
+        format!("number={pr_number}"),
+    ]
+}
+
+/// The first ready-for-review event's time (ms) out of a [`READY_AT_QUERY`]
+/// response, or the PR's creation time when it was opened ready — it never
+/// was a draft, or its first convert-to-draft precedes its first ready event.
+/// `None` when neither parses.
+pub fn parse_ready_at(value: &Value) -> Option<i64> {
+    let pr = value.pointer("/data/repository/pullRequest")?;
+    let first = |alias: &str| {
+        pr.pointer(&format!("/{alias}/nodes/0/createdAt"))
+            .and_then(Value::as_str)
+            .and_then(iso_millis)
+    };
+    let created = pr
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .and_then(iso_millis);
+    match (first("ready"), first("draft")) {
+        // Sent back to draft before its first ready event: it was opened
+        // ready, so that event is a *re*-ready and creation is the answer.
+        (Some(ready), Some(draft)) if draft <= ready => created.or(Some(ready)),
+        (Some(ready), _) => Some(ready),
+        (None, _) => created,
+    }
+}
+
+/// A GitHub ISO-8601 timestamp (`2026-11-26T22:00:00Z`) as unix ms.
+fn iso_millis(s: &str) -> Option<i64> {
+    crate::agent::usage::parse_iso8601_secs(s).map(|secs| secs * 1000)
+}
+
 /// `gh` args to read the repo's `owner/name` (needed for the GraphQL query).
 pub fn name_with_owner_args() -> Vec<String> {
     vec![
@@ -1043,6 +1104,28 @@ pub fn pr_image_url(name_with_owner: &str, commit: &str, file: &str) -> String {
 }
 
 /// Real GitHub forge via the `gh` CLI.
+/// The repo's GitHub `(owner, name)`, for GraphQL queries. Cached per repo
+/// path: a review scan asks once per PR, and a `gh repo view` round trip each
+/// time doubled the cost of a backfill. Only successes are cached.
+async fn owner_and_name(repo: &Path) -> Result<(String, String)> {
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, (String, String)>>> =
+        LazyLock::new(Default::default);
+    if let Some(hit) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(repo) {
+        return Ok(hit.clone());
+    }
+    let nwo = run_gh(repo, &name_with_owner_args()).await?;
+    let nwo = nwo.trim();
+    let (owner, name) = nwo
+        .split_once('/')
+        .ok_or_else(|| CoreError::other(format!("unexpected repo name from gh: {nwo:?}")))?;
+    let pair = (owner.to_string(), name.to_string());
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(repo.to_path_buf(), pair.clone());
+    Ok(pair)
+}
+
 pub struct GhForge;
 
 #[async_trait]
@@ -1174,6 +1257,12 @@ impl Forge for GhForge {
         Ok(parse_pr_authors(&value))
     }
 
+    async fn pr_ready_at(&self, repo: &Path, pr_number: u64) -> Result<Option<i64>> {
+        let (owner, name) = owner_and_name(repo).await?;
+        let json = run_gh(repo, &ready_at_query_args(&owner, &name, pr_number)).await?;
+        Ok(parse_ready_at(&serde_json::from_str(&json)?))
+    }
+
     async fn list_submitted_reviews(
         &self,
         repo: &Path,
@@ -1248,12 +1337,8 @@ impl Forge for GhForge {
 
     async fn list_threads(&self, repo: &Path, pr_number: u64) -> Result<Vec<ReviewThread>> {
         // GraphQL needs owner/name explicitly (no REST-style templating).
-        let nwo = run_gh(repo, &name_with_owner_args()).await?;
-        let nwo = nwo.trim();
-        let (owner, name) = nwo
-            .split_once('/')
-            .ok_or_else(|| CoreError::other(format!("unexpected repo name from gh: {nwo:?}")))?;
-        let json = run_gh(repo, &review_threads_query_args(owner, name, pr_number)).await?;
+        let (owner, name) = owner_and_name(repo).await?;
+        let json = run_gh(repo, &review_threads_query_args(&owner, &name, pr_number)).await?;
         Ok(parse_review_threads(&serde_json::from_str(&json)?))
     }
 
@@ -1702,9 +1787,92 @@ mod tests {
             .iter()
             .find(|a| a.contains("headRefName"))
             .expect("--json field list");
-        for f in ["body", "statusCheckRollup", "mergeable"] {
+        for f in ["body", "statusCheckRollup", "mergeable", "createdAt"] {
             assert!(fields.contains(f), "missing {f} in {fields}");
         }
+    }
+
+    #[test]
+    fn parse_review_prs_reads_created_at_as_millis() {
+        let value = serde_json::json!([
+            { "number": 1, "title": "t", "createdAt": "2024-05-01T10:00:00Z" },
+            { "number": 2, "title": "t" },
+            { "number": 3, "title": "t", "createdAt": "garbage" },
+        ]);
+        let prs = parse_review_prs(&value, false);
+        assert_eq!(prs[0].created_at, Some(1_714_557_600_000));
+        assert_eq!(prs[1].created_at, None);
+        assert_eq!(prs[2].created_at, None);
+    }
+
+    #[test]
+    fn ready_at_query_args_pass_owner_repo_and_a_typed_number() {
+        let args = ready_at_query_args("galadrimteam", "fftir-thot", 335);
+        assert_eq!(&args[0..2], &["api", "graphql"]);
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with("query=") && a.contains("READY_FOR_REVIEW_EVENT")));
+        assert!(args.windows(2).any(|w| w == ["-f", "owner=galadrimteam"]));
+        assert!(args.windows(2).any(|w| w == ["-f", "repo=fftir-thot"]));
+        assert!(args.windows(2).any(|w| w == ["-F", "number=335"]));
+    }
+
+    #[test]
+    fn parse_ready_at_prefers_the_first_ready_event_over_creation() {
+        let pr = |nodes: Value| {
+            serde_json::json!({ "data": { "repository": { "pullRequest": {
+                "createdAt": "2024-05-01T10:00:00Z",
+                "ready": { "nodes": nodes },
+                "draft": { "nodes": [] },
+            }}}})
+        };
+        // Opened as a draft, marked ready a day later: the ready event wins.
+        assert_eq!(
+            parse_ready_at(&pr(
+                serde_json::json!([{ "createdAt": "2024-05-02T10:00:00.5Z" }])
+            )),
+            Some(1_714_644_000_000)
+        );
+        // Never a draft: creation is when it became ready.
+        assert_eq!(
+            parse_ready_at(&pr(serde_json::json!([]))),
+            Some(1_714_557_600_000)
+        );
+        // A malformed event falls back to creation too.
+        assert_eq!(
+            parse_ready_at(&pr(serde_json::json!([{ "createdAt": 12 }]))),
+            Some(1_714_557_600_000)
+        );
+        // No PR in the response at all.
+        assert_eq!(parse_ready_at(&serde_json::json!({ "data": null })), None);
+    }
+
+    #[test]
+    fn parse_ready_at_uses_creation_when_opened_ready_then_drafted() {
+        let pr = |draft: &str| {
+            serde_json::json!({ "data": { "repository": { "pullRequest": {
+                "createdAt": "2024-05-01T10:00:00Z",
+                "ready": { "nodes": [{ "createdAt": "2024-05-03T10:00:00Z" }] },
+                "draft": { "nodes": [{ "createdAt": draft }] },
+            }}}})
+        };
+        // Opened ready, sent to draft on day 2, re-readied on day 3: it was
+        // first ready at creation.
+        assert_eq!(
+            parse_ready_at(&pr("2024-05-02T10:00:00Z")),
+            Some(1_714_557_600_000)
+        );
+        // Opened as a draft, readied on day 3, drafted again later: the
+        // ready event still wins.
+        assert_eq!(
+            parse_ready_at(&pr("2024-05-04T10:00:00Z")),
+            Some(1_714_730_400_000)
+        );
+    }
+
+    #[test]
+    fn ready_at_query_reads_the_first_convert_to_draft_event() {
+        assert!(READY_AT_QUERY.contains("CONVERT_TO_DRAFT_EVENT"));
     }
 
     #[test]

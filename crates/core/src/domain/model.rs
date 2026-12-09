@@ -1501,6 +1501,12 @@ pub struct ReviewTask {
     pub last_session: Option<String>,
     #[serde(rename = "cost_usd", default)]
     pub cost: Cost,
+    /// When the PR first became ready for review on the forge (its first
+    /// ready-for-review event, or its creation if it never was a draft), ms.
+    /// `None` until a scan resolves it; `#[serde(default)]` keeps old tasks
+    /// loadable.
+    #[serde(default)]
+    pub ready_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1536,6 +1542,7 @@ impl ReviewTask {
             session_id: Uuid::new_v4(),
             last_session: None,
             cost: Cost::ZERO,
+            ready_at: None,
             created_at: now,
             updated_at: now,
         }
@@ -1543,6 +1550,13 @@ impl ReviewTask {
 
     pub fn column(&self) -> ReviewColumn {
         self.status.column()
+    }
+
+    /// How long this PR has been waiting: when it first became ready for
+    /// review, or — when the forge never told us — when usine first saw it.
+    /// The board's sort and its age badge both read this so they agree.
+    pub fn ready_since(&self) -> i64 {
+        self.ready_at.unwrap_or(self.created_at)
     }
 
     /// The local branch a review checkout lands on. Stable per PR, so the diff
@@ -2118,6 +2132,22 @@ mod tests {
             serde_json::from_value::<Card>(v).unwrap().origin,
             CardOrigin::Mcp
         );
+    }
+
+    #[test]
+    fn a_review_task_without_ready_at_loads_and_falls_back_to_created_at() {
+        let task = ReviewTask::new(Uuid::new_v4(), 7, "t", "a", "u", "h", "main");
+        let mut v = serde_json::to_value(&task).unwrap();
+        v.as_object_mut().unwrap().remove("ready_at");
+        let back: ReviewTask = serde_json::from_value(v).unwrap();
+        assert_eq!(back.ready_at, None);
+        assert_eq!(back.ready_since(), back.created_at);
+
+        let mut ready = back.clone();
+        ready.ready_at = Some(1_000);
+        let v = serde_json::to_value(&ready).unwrap();
+        let back: ReviewTask = serde_json::from_value(v).unwrap();
+        assert_eq!(back.ready_since(), 1_000);
     }
 
     #[test]

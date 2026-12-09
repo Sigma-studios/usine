@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::diff::{compute_branch_diff, fold_all, fold_unanchorable, DiffData};
+use crate::infra::forge::PrSummary;
 use crate::infra::git::remote_tracking_base;
 use futures::future::BoxFuture;
 
@@ -212,6 +213,26 @@ impl Executor {
         Ok(())
     }
 
+    /// When `pr` first became ready for review, best effort: the forge's
+    /// draft-aware answer, else the listing's creation time. Asked once per PR
+    /// (on discovery or backfill), never on every poll.
+    async fn resolve_ready_at(&self, project: &Project, pr: &PrSummary) -> Option<i64> {
+        match self
+            .forge_for(project)
+            .pr_ready_at(&project.path, pr.number)
+            .await
+        {
+            Ok(Some(at)) => Some(at),
+            Ok(None) => pr.created_at,
+            // Not the creation time: it's stored for good, and would age a
+            // PR that sat as a draft. Unset retries on the next scan.
+            Err(e) => {
+                tracing::warn!("review scan: ready time of #{} failed: {e}", pr.number);
+                None
+            }
+        }
+    }
+
     /// Poll a project's configured contributors for open, not-yet-reviewed PRs and
     /// create a `ToReview` task for each PR we don't already track. Emits the
     /// project's full task list so the UI can refresh its badges and board.
@@ -274,19 +295,30 @@ impl Executor {
                     // again was reopened on GitHub — heal it back to the queue.
                     let reopened =
                         matches!(tracked.status, ReviewStatus::MergedWithoutReview { .. });
+                    // Backfill tasks tracked before the ready time was
+                    // recorded. Once set it's never overwritten: it's the
+                    // *first* time the PR was ready, reopen or not.
+                    let ready_at = match tracked.ready_at {
+                        Some(_) => None,
+                        None => self.resolve_ready_at(&project, pr).await,
+                    };
                     let changed = reopened
+                        || ready_at.is_some()
                         || tracked.pr_title != pr.title
                         || tracked.body != pr.body
                         || tracked.checks != pr.checks
                         || tracked.mergeable != pr.mergeable
                         || tracked.base_ref != base;
                     if changed {
-                        self.store.mutate_review_task(tracked.id, |t| {
+                        let mutated = self.store.mutate_review_task(tracked.id, |t| {
                             t.pr_title = pr.title.clone();
                             t.body = pr.body.clone();
                             t.checks = pr.checks;
                             t.mergeable = pr.mergeable;
                             t.base_ref = base.clone();
+                            if t.ready_at.is_none() {
+                                t.ready_at = ready_at;
+                            }
                             if reopened {
                                 t.status = ReviewStatus::ToReview;
                                 t.updated_at = now_millis();
@@ -294,7 +326,13 @@ impl Executor {
                             // Otherwise not a user-facing edit — same reasoning
                             // as the comment poll, don't bump `updated_at`.
                             Ok(())
-                        })?;
+                        });
+                        match mutated {
+                            // Dismissed (deleted) while this scan awaited the
+                            // forge — skip it, finish the rest of the scan.
+                            Ok(_) | Err(CoreError::NotFound(_)) => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                     continue;
                 }
@@ -310,6 +348,7 @@ impl Executor {
                 task.body = pr.body.clone();
                 task.checks = pr.checks;
                 task.mergeable = pr.mergeable;
+                task.ready_at = self.resolve_ready_at(&project, pr).await;
                 self.store.upsert_review_task(&task)?;
             }
             // Reconcile tracked tasks whose PR left the open listing. Absence

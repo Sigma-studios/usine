@@ -35,6 +35,9 @@ pub fn ReviewBoard() -> Element {
     if let Some(q) = super::search::query() {
         tasks.retain(|t| super::search::matches(&t.pr_title, &q));
     }
+    // Oldest-waiting first. Every column filters this list in order, so each
+    // lane comes out sorted; PR number breaks ties deterministically.
+    tasks.sort_by_key(|t| (t.ready_since(), t.pr_number));
 
     rsx! {
         div { class: "review-area",
@@ -128,6 +131,20 @@ fn ReviewTaskCard(task: ReviewTask) -> Element {
     // slot: the task reads `Reviewing`, but nothing is executing — show its
     // place in line instead of a spinner.
     let queued_pos = state.queue_position(id);
+    let ready_since = task.ready_since();
+    let ready_ago = super::sessions::ago(ready_since, usine_core::now_millis());
+    let ready_when = chrono::DateTime::from_timestamp_millis(ready_since)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default();
+    let ready_title = if task.ready_at.is_some() {
+        format!("Ready for review since {ready_when}")
+    } else {
+        format!("First seen by usine {ready_when}")
+    };
 
     let st = &task.status;
     let status_label = st.status_label();
@@ -261,6 +278,7 @@ fn ReviewTaskCard(task: ReviewTask) -> Element {
             }
             div { class: "card-meta",
                 span { class: "review-author", "@{task.author}" }
+                span { class: "badge age", title: "{ready_title}", "ready {ready_ago}" }
                 if (running || busy) && queued_pos.is_none() {
                     span { class: "spinner" }
                 }

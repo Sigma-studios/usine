@@ -62,6 +62,9 @@ pub struct PrSummary {
     pub checks: CheckStatus,
     /// Whether it merges cleanly into its base.
     pub mergeable: Mergeable,
+    /// When the PR was opened on the forge (ms), if the listing reports it.
+    /// The fallback for [`Forge::pr_ready_at`] when that has nothing better.
+    pub created_at: Option<i64>,
 }
 
 /// A PR's live lifecycle state on the forge, as opposed to the snapshot taken
@@ -200,6 +203,15 @@ pub trait Forge: Send + Sync {
     /// Defaulted rather than required: test doubles never call it.
     async fn list_pr_authors(&self, _repo: &Path) -> Result<Vec<String>> {
         Ok(Vec::new())
+    }
+
+    /// When the PR first became ready for review (ms): its first
+    /// draft→ready transition, or its creation if it never was a draft.
+    /// `None` when the forge can't say cheaply — the scan then falls back to
+    /// the listing's [`PrSummary::created_at`]. Defaulted: only GitHub knows
+    /// the draft history.
+    async fn pr_ready_at(&self, _repo: &Path, _pr_number: u64) -> Result<Option<i64>> {
+        Ok(None)
     }
 
     /// The latest submitted review per reviewer (who actually reviewed).

@@ -318,6 +318,13 @@ pub fn pr_summary(repo: &AzureRepo, pr: &Value, checks: CheckStatus) -> PrSummar
         body: text(pr, "description"),
         checks,
         mergeable: mergeable(pr),
+        // Azure doesn't expose the draft→published moment without walking
+        // the PR's threads, so creation stands in for "ready".
+        created_at: pr
+            .get("creationDate")
+            .and_then(Value::as_str)
+            .and_then(crate::agent::usage::parse_iso8601_secs)
+            .map(|secs| secs * 1000),
     }
 }
 

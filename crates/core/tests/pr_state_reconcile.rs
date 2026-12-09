@@ -464,6 +464,7 @@ async fn a_reopened_pr_heals_back_to_the_queue() {
             body: String::new(),
             checks: CheckStatus::None,
             mergeable: Mergeable::Unknown,
+            created_at: None,
         }],
     });
     let mut rx = polling(store.clone(), forge);

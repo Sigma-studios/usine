@@ -398,6 +398,8 @@ body.resizing .info-tip { visibility: hidden; opacity: 0; }
 .badge.cost { background: var(--badge-cost-bg); color: var(--badge-cost-fg); }
 .badge.intervention { background: var(--amber); color: var(--intervention-fg); font-weight: 600; }
 .badge.status { background: var(--panel-2); color: var(--muted); }
+/* How long a review PR has been waiting ("ready 3 d ago"). */
+.badge.age { background: var(--panel-2); color: var(--muted); font-variant-numeric: tabular-nums; }
 /* A run parked in the run queue, waiting for a free concurrency slot. */
 .badge.queued { background: transparent; border: 1px dashed var(--border); color: var(--muted); font-variant-numeric: tabular-nums; }
 /* The card's kind ("Investigation"): an outline chip, not a status. */

@@ -77,6 +77,10 @@ impl Forge for SimForge {
     }
 
     async fn list_review_prs(&self, _repo: &Path, scope: ReviewScope) -> Result<Vec<PrSummary>> {
+        // Staggered ready times so the board's oldest-first order is visible:
+        // #101 has waited longest, then #103 (when listed), then #102.
+        const HOUR: i64 = 3_600_000;
+        let ago = |ms: i64| Some(crate::now_millis() - ms);
         let mut prs = vec![
             PrSummary {
                 number: 101,
@@ -91,6 +95,7 @@ impl Forge for SimForge {
                     .into(),
                 checks: CheckStatus::Passing,
                 mergeable: Mergeable::Clean,
+                created_at: ago(5 * 24 * HOUR),
             },
             PrSummary {
                 number: 102,
@@ -102,6 +107,7 @@ impl Forge for SimForge {
                 body: "The fixture raced the seeder; awaits it explicitly now.".into(),
                 checks: CheckStatus::Failing,
                 mergeable: Mergeable::Conflicting,
+                created_at: ago(2 * HOUR),
             },
         ];
         // "Everyone" mode must be visibly different in the simulator: a PR by
@@ -118,6 +124,7 @@ impl Forge for SimForge {
                 body: "Drive-by fix from a fork — the author isn't a repo collaborator.".into(),
                 checks: CheckStatus::Passing,
                 mergeable: Mergeable::Clean,
+                created_at: ago(3 * 24 * HOUR),
             });
         }
         Ok(prs)
