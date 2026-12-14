@@ -279,6 +279,7 @@ pub(crate) fn SessionDetail() -> Element {
                             steerable: running && session.provider == Provider::Claude,
                             has_queue: !session.queued.is_empty(),
                             wrapping_up: session.is_wrapping_up(),
+                            awaiting: session.awaiting_background,
                         }
                     }
                 }
@@ -345,9 +346,20 @@ fn Conversation(session: Session) -> Element {
                             reveal(&path);
                         }
                     };
+                    // The work block this turn opens, if any (see `section_bounds`).
+                    let work = bounds.iter().position(|b| b.after_turn == i).map(|w| rsx! {
+                        WorkSection {
+                            key: "w{i}",
+                            id,
+                            folder: work_folder.clone(),
+                            start: bounds[w].start,
+                            end: bounds[w].end,
+                            live: running && Some(w) == last_bound,
+                            final_text: bounds[w].final_text.clone(),
+                        }
+                    });
                     match turn.kind {
                         SessionTurnKind::User | SessionTurnKind::Answer | SessionTurnKind::Notice => {
-                            let work = bounds.iter().position(|b| b.after_turn == i);
                             let (head, rest) = notice_parts(&turn.text);
                             rsx! {
                                 if turn.kind == SessionTurnKind::Notice {
@@ -366,17 +378,7 @@ fn Conversation(session: Session) -> Element {
                                         TurnAttachments { paths: turn.attachments.clone() }
                                     }
                                 }
-                                if let Some(w) = work {
-                                    WorkSection {
-                                        key: "w{i}",
-                                        id,
-                                        folder: work_folder.clone(),
-                                        start: bounds[w].start,
-                                        end: bounds[w].end,
-                                        live: running && Some(w) == last_bound,
-                                        final_text: bounds[w].final_text.clone(),
-                                    }
-                                }
+                                {work}
                             }
                         }
                         SessionTurnKind::Agent => rsx! {
@@ -387,6 +389,9 @@ fn Conversation(session: Session) -> Element {
                                     ArtifactText { text: turn.text.clone(), on_path: open_path }
                                 }
                             }
+                            // What the run did after this reply (background
+                            // agents reporting, the agent resuming).
+                            {work}
                         },
                         SessionTurnKind::Question => rsx! {
                             div { key: "{i}", class: "turn turn-question",
@@ -412,6 +417,14 @@ fn Conversation(session: Session) -> Element {
             }
             if running {
                 div { class: "turn-live",
+                    if let Some(waiting) = waiting_line(&session) {
+                        // The agent replied and only its background work goes
+                        // on: nothing to wait for before writing back.
+                        div { class: "turn turn-waiting",
+                            span { class: "waiting-dot" }
+                            span { "{waiting}" }
+                        }
+                    } else {
                     div { class: "turn turn-working",
                         span { class: "spinner" }
                         if let Some(note) = &session.status_note {
@@ -420,6 +433,7 @@ fn Conversation(session: Session) -> Element {
                         } else {
                             span { "Working…" }
                         }
+                    }
                     }
                     BackgroundTasks { tasks: session.bg_tasks.clone(), running: true }
                 }
@@ -438,6 +452,18 @@ fn Conversation(session: Session) -> Element {
             div { id: "session-end-{id}" }
         }
     }
+}
+
+/// The live strip's line while the agent sits between turns of a live run,
+/// replied, with only its background work still going (see
+/// `Session::awaiting_background`); `None` while it works itself.
+pub(crate) fn waiting_line(session: &Session) -> Option<String> {
+    if !session.awaiting_background {
+        return None;
+    }
+    session
+        .running_bg_summary()
+        .map(|work| format!("{work} working — you can keep chatting"))
 }
 
 /// A notice's first line (its row) and the rest (shown when unfolded).
@@ -707,6 +733,9 @@ fn Composer(
     /// Wrap up was already asked this turn (nothing sent since).
     #[props(default)]
     wrapping_up: bool,
+    /// The agent replied and only its background agents still work.
+    #[props(default)]
+    awaiting: bool,
 ) -> Element {
     let state = use_context::<AppState>();
     let mut text = drafts::use_draft(session_id, "session-message", String::new);
@@ -725,6 +754,12 @@ fn Composer(
             "Start session",
             "Send the message above to the agent",
             "Add to the message before starting (optional)…",
+        )
+    } else if live && awaiting {
+        (
+            "Send",
+            "The agent answers at once; its background agents keep working",
+            "Message the agent while its background agents work",
         )
     } else if live {
         (

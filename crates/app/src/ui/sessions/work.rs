@@ -1,7 +1,9 @@
 //! The agent's work between two of your messages — its interim prose, its
 //! thinking and its tool calls — as one collapsible block under the message
-//! that started it. Open while the agent works; once it is done it folds to a
-//! header and the agent's last interim remark.
+//! that started it. A reply posted while the run goes on (a session agent
+//! answering while its background agents work) closes the block, and what
+//! follows opens a new one under that reply. Open while the agent works;
+//! once it is done it folds to a header and the agent's last interim remark.
 
 use std::path::{Path, PathBuf};
 
@@ -34,9 +36,12 @@ pub(super) struct Bound {
 /// queued message keeps its queue-time stamp but is only sent after the reply
 /// it waited behind, and a batch's earlier messages get empty blocks that are
 /// dropped. A retry adds no message, so it stays in the failed turn's block.
-/// A reply's own millisecond stays with the block it closes: the run's last
-/// prose is logged in the same stdout burst, so a batch waiting behind that
-/// reply starts one millisecond after it.
+/// A reply closes the block before it and opens a continuation under it, for
+/// work the run does after replying (background agents reporting, the agent
+/// resuming); an empty one is dropped like any other. A reply's own
+/// millisecond stays with the block it closes: the run's last prose is logged
+/// in the same stdout burst, so what follows the reply starts one millisecond
+/// after it.
 pub(super) fn section_bounds(turns: &[SessionTurn]) -> Vec<Bound> {
     let mut latest = i64::MIN;
     let mut out: Vec<Bound> = Vec::new();
@@ -62,7 +67,14 @@ pub(super) fn section_bounds(turns: &[SessionTurn]) -> Vec<Bound> {
             SessionTurnKind::Agent => {
                 if let Some(prev) = out.last_mut() {
                     prev.final_text = Some(turn.text.clone());
+                    prev.end = Some(latest);
                 }
+                out.push(Bound {
+                    after_turn: i,
+                    start: latest,
+                    end: None,
+                    final_text: None,
+                });
             }
             SessionTurnKind::Question | SessionTurnKind::Error | SessionTurnKind::Interrupted => {}
         }
@@ -178,6 +190,14 @@ pub(super) fn work_items(
     out
 }
 
+/// Whether a block has nothing worth a block of its own: only the run's
+/// "✔ finished" line, logged after its last reply.
+pub(super) fn is_trivial(items: &[WorkItem]) -> bool {
+    items
+        .iter()
+        .all(|it| it.kind == WorkKind::Note && it.text.starts_with('✔'))
+}
+
 /// What a folded block still shows: the agent's last interim remark — never
 /// its thinking or a tool call.
 pub(super) fn preview(items: &[WorkItem]) -> Option<&str> {
@@ -248,7 +268,7 @@ pub(super) fn WorkSection(
              if(gap<120)end.scrollIntoView({{block:'end'}});}},0);"
         ));
     }));
-    if work.items.is_empty() {
+    if is_trivial(&work.items) {
         return rsx! {};
     }
 
@@ -380,8 +400,10 @@ mod tests {
         assert_eq!(
             spans(&section_bounds(&turns)),
             vec![
-                (0, 10, Some(60), Some("done")),
-                (2, 60, None, Some("docs too")),
+                (0, 10, Some(51), Some("done")),
+                (1, 51, Some(60), None),
+                (2, 60, Some(91), Some("docs too")),
+                (3, 91, None, None),
             ]
         );
     }
@@ -400,7 +422,8 @@ mod tests {
             spans(&section_bounds(&turns)),
             vec![
                 (0, 10, Some(51), Some("first done")),
-                (3, 51, None, Some("batch done")),
+                (3, 51, Some(81), Some("batch done")),
+                (4, 81, None, None),
             ]
         );
     }
@@ -438,7 +461,11 @@ mod tests {
         ];
         assert_eq!(
             spans(&section_bounds(&turns)),
-            vec![(0, 10, Some(30), None), (1, 30, None, Some("both done"))]
+            vec![
+                (0, 10, Some(30), None),
+                (1, 30, Some(71), Some("both done")),
+                (2, 71, None, None),
+            ]
         );
     }
 
@@ -455,9 +482,68 @@ mod tests {
             spans(&section_bounds(&turns)),
             vec![
                 (0, 10, Some(30), None),
-                (2, 30, None, Some("done after retry"))
+                (2, 30, Some(91), Some("done after retry")),
+                (4, 91, None, None),
             ]
         );
+    }
+
+    // A session agent replied, its background agent then woke it and it
+    // replied again, all in one run: the work after the first reply is a
+    // block of its own, under that reply.
+    #[test]
+    fn a_reply_mid_run_opens_a_block_under_it() {
+        let turns = [
+            turn(10, User, "look into it"),
+            turn(40, Agent, "started a background agent"),
+            turn(90, Agent, "it reported: all good"),
+        ];
+        assert_eq!(
+            spans(&section_bounds(&turns)),
+            vec![
+                (0, 10, Some(41), Some("started a background agent")),
+                (1, 41, Some(91), Some("it reported: all good")),
+                (2, 91, None, None),
+            ]
+        );
+        // A message sent in between splits the continuation.
+        let turns = [
+            turn(10, User, "look into it"),
+            turn(40, Agent, "started a background agent"),
+            turn(60, User, "also the docs"),
+            turn(70, Agent, "noted"),
+            turn(90, Agent, "it reported: all good"),
+        ];
+        assert_eq!(
+            spans(&section_bounds(&turns)),
+            vec![
+                (0, 10, Some(41), Some("started a background agent")),
+                (1, 41, Some(60), None),
+                (2, 60, Some(71), Some("noted")),
+                (3, 71, Some(91), Some("it reported: all good")),
+                (4, 91, None, None),
+            ]
+        );
+    }
+
+    // The run's "✔ finished" line, logged after its last reply, makes no
+    // block of its own; real work after a reply does.
+    #[test]
+    fn a_block_holding_only_the_finish_line_is_trivial() {
+        let only_finish = work_items(&lines(&["✔ finished"]), 0, Path::new("/w"), None);
+        assert!(is_trivial(&only_finish));
+        assert!(is_trivial(&[]));
+        let work = work_items(
+            &lines(&[
+                "⧉ agent finished: Survey",
+                "Back with the results.",
+                "✔ finished",
+            ]),
+            0,
+            Path::new("/w"),
+            None,
+        );
+        assert!(!is_trivial(&work));
     }
 
     #[test]

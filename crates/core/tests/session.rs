@@ -1426,3 +1426,96 @@ async fn a_files_only_saved_session_whose_files_are_gone_does_not_start_empty() 
     assert_eq!(spy.count(), 0, "nothing to send, so nothing starts");
     assert!(store.get_session(id).unwrap().is_not_started());
 }
+
+fn agent_texts(s: &Session) -> Vec<String> {
+    s.turns
+        .iter()
+        .filter(|t| t.kind == SessionTurnKind::Agent)
+        .map(|t| t.text.clone())
+        .collect()
+}
+
+// A Claude session's agent replies while its background agent works: the
+// reply lands as a reply at once, the session reads as waiting on that
+// agent, and the run's end adds no empty bubble after the last reply.
+#[tokio::test]
+async fn a_reply_lands_at_once_while_background_agents_work() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let spy = SpyFactory::default();
+    let (handle, mut rx) = spawn(&store, &spy);
+    let id = Uuid::new_v4();
+
+    create(&handle, id, folder.path(), "Look into it [bg-reply]");
+    let seen = updates_until_finished(&mut rx, id).await;
+    let first = seen
+        .iter()
+        .position(|s| s.last_turn_of(SessionTurnKind::Agent).is_some())
+        .expect("a reply before the run ended");
+    let s = &seen[first];
+    assert!(s.is_running(), "the run goes on behind the reply");
+    assert!(s.awaiting_background);
+    assert!(s.unread, "a new reply is news");
+    assert_eq!(s.running_agents().len(), 1);
+    assert!(s.status_note.is_none());
+    assert!(agent_texts(s)[0].contains("background agent"));
+    assert!(
+        seen[first..]
+            .iter()
+            .any(|s| s.is_running() && !s.awaiting_background),
+        "the agent resuming ends the wait"
+    );
+    // Its last reply comes once the subagent is done: nothing left to wait
+    // on, so it isn't announced as one.
+    let last = seen
+        .iter()
+        .find(|s| agent_texts(s).len() == 2)
+        .expect("the final reply");
+    assert!(
+        !last.awaiting_background,
+        "a reply with no background work running isn't a wait"
+    );
+
+    let s = seen.last().unwrap();
+    assert!(finished(&s.status));
+    assert!(!s.awaiting_background);
+    let replies = agent_texts(s);
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert!(replies[1].contains("finished"), "{replies:?}");
+    assert!(replies.iter().all(|r| !r.trim().is_empty()));
+    assert_eq!(spy.count(), 1);
+}
+
+// A message sent while the agent waits on its background agent goes to the
+// live agent, whose answer is its own reply.
+#[tokio::test]
+async fn a_message_while_background_agents_work_gets_its_own_reply() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let spy = SpyFactory::default();
+    let (handle, mut rx) = spawn(&store, &spy);
+    let id = Uuid::new_v4();
+
+    create(&handle, id, folder.path(), "Look into it [bg-reply]");
+    wait_session(&mut rx, id, |s| s.awaiting_background).await;
+    send(&handle, id, "also check the docs");
+    let s = wait_session(&mut rx, id, |s| user_texts(s).len() == 2).await;
+    assert!(s.is_running());
+    assert!(!s.awaiting_background, "the agent has a message to answer");
+    assert!(s.queued.is_empty(), "sent live, not queued");
+
+    let s = wait_status(&mut rx, id, finished).await;
+    let kinds: Vec<_> = s.turns.iter().map(|t| t.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            SessionTurnKind::User,
+            SessionTurnKind::Agent,
+            SessionTurnKind::User,
+            SessionTurnKind::Agent,
+            SessionTurnKind::Agent,
+        ]
+    );
+    assert!(agent_texts(&s)[1].contains("also check the docs"));
+    assert_eq!(spy.count(), 1, "the running turn handled it");
+}

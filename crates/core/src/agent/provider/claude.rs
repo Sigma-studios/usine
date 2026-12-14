@@ -6,7 +6,8 @@
 //! `result` line: that line only closes a *turn*, and while background work
 //! (`Monitor`, `Bash run_in_background`) is pending the CLI keeps the process
 //! alive and wakes the agent for further turns. The last `result` is the run's
-//! answer (see [`TurnGate`]). The plan phase runs read-only (`--permission-mode plan`);
+//! answer — except in sessions, which get each turn's answer as it arrives
+//! and only the run's end held (see [`TurnGate`]). The plan phase runs read-only (`--permission-mode plan`);
 //! implement/fix phases run autonomously (`--dangerously-skip-permissions`) in
 //! the card's worktree. Relies on the user's existing `claude` auth.
 
@@ -24,7 +25,7 @@ use tokio::time::{sleep_until, timeout, Instant};
 use crate::agent::block;
 use crate::agent::events::{AgentEvent, RunControl};
 use crate::domain::model::{supported_efforts, Provider, Usage};
-use crate::domain::session::{strip_status_lines, BgTaskStatus, TaskEvent, TURN_REPLY_SEPARATOR};
+use crate::domain::session::{strip_status_lines, BgTaskStatus, TaskEvent};
 use crate::error::{CoreError, Result};
 use crate::infra::process::{kill_tree, track_agent};
 
@@ -688,13 +689,14 @@ fn is_blank_reply(result: &str) -> bool {
 /// card on an interim "waiting for…" message and dropped the real answer (with
 /// its `usine-commit`/`usine-handoff` blocks). So every `Done`/`Error` is held,
 /// each later one replaces it, and [`TurnGate::finish`] releases the last at EOF.
-/// The exception is a result kept by [`TurnGate::keep_held`] (it answered the
-/// turn before a live message): it is joined ahead of the final one.
 ///
-/// Session runs set `join_turns`: there a turn's answer is often the real reply
+/// Session runs set `join_turns`: there each turn's answer is a real reply
 /// (the agent answers, then a background subagent wakes it and it answers
-/// again), so every non-empty result is kept and joined with
-/// [`TURN_REPLY_SEPARATOR`]. Card runs keep "last wins" — their parsers read the
+/// again, or it answers a live message), so every non-empty result is also
+/// forwarded at once as an [`AgentEvent::TurnReply`] — the session shows it as
+/// a reply while the run goes on. Only the run's end is held: the final `Done`
+/// carries the run's cost and usage with an empty result, every answer having
+/// already gone out. Card runs keep "last wins" — their parsers read the
 /// commit/handoff blocks from the final reply. Write runs (`keep_answer`) are
 /// the exception: their prompt requires a `usine-commit`/`usine-handoff` (or
 /// `usine-no-work`) block, so a last turn with no `usine-*` block after an
@@ -706,17 +708,21 @@ fn is_blank_reply(result: &str) -> bool {
 /// block-less last turn there can be the real, revised answer.
 #[derive(Default)]
 struct TurnGate {
-    /// Keep every turn's non-empty result rather than only the last (sessions).
+    /// Forward every turn's non-empty result as a `TurnReply` (sessions).
     join_turns: bool,
     /// Write runs: release the latest block-carrying turn over a block-less
     /// final one (see above).
     keep_answer: bool,
     /// The latest terminal event (`Done`/`Error`) seen, not yet forwarded.
     held: Option<AgentEvent>,
-    /// Results of earlier turns that must reach the final answer.
-    kept: Vec<String>,
-    /// Whether `held` is the last of `kept`, so the next event is the agent
-    /// picking up the live message rather than resuming after background work.
+    /// Sessions: the last turn answer forwarded as a `TurnReply` since the
+    /// user last wrote, so a wake-up turn repeating it isn't posted twice.
+    /// Cleared by [`TurnGate::message_sent`]: an answer to a new message is
+    /// posted even when its text matches an earlier one ("Done.").
+    last_reply: Option<String>,
+    /// Whether the next event is the agent picking up a live message written
+    /// before `held` was read, rather than resuming after background work
+    /// (see [`TurnGate::expect_message_turn`]).
     held_kept: bool,
     /// Write runs: the latest turn result carrying a `usine-*` block — the
     /// agent's real answer, kept in case a later wake-up turn only acknowledges it.
@@ -744,14 +750,15 @@ impl TurnGate {
                 } => {
                     self.usage += usage;
                     self.cost_usd = self.cost_usd.max(cost_usd);
-                    // Sessions keep the replaced turn's answer. A kept held
-                    // result is already the last of `kept`.
-                    if self.join_turns && !self.held_kept {
-                        if let Some(AgentEvent::Done { result: prev, .. }) = &self.held {
-                            if !is_blank_reply(prev) && prev.trim() != result.trim() {
-                                self.kept.push(prev.clone());
-                            }
-                        }
+                    // Sessions post each turn's answer as it arrives.
+                    if self.join_turns
+                        && !is_blank_reply(&result)
+                        && self.last_reply.as_deref().map(str::trim) != Some(result.trim())
+                    {
+                        self.last_reply = Some(result.clone());
+                        out.push(AgentEvent::TurnReply {
+                            text: result.clone(),
+                        });
                     }
                     if self.keep_answer && block::has_any_usine_block(&result) {
                         self.answer = Some(result.clone());
@@ -813,41 +820,34 @@ impl TurnGate {
         self.held.is_some() && !self.resumed_announced && !self.held_kept
     }
 
-    /// Keep the held result: a live message written before it was read
-    /// makes the CLI run another turn, whose result must not replace it.
-    fn keep_held(&mut self) {
-        if let Some(AgentEvent::Done { result, .. }) = &self.held {
-            if !is_blank_reply(result) {
-                self.kept.push(result.clone());
-            }
+    /// A live message was written before the held result was read: the CLI
+    /// takes it as a next turn, so the next activity is the agent picking it
+    /// up, not resuming after background work. (Sessions only — the held
+    /// result's answer has already gone out as a `TurnReply`.)
+    fn expect_message_turn(&mut self) {
+        if matches!(self.held, Some(AgentEvent::Done { .. })) {
             self.held_kept = true;
         }
+        self.message_sent();
     }
 
-    /// The run's final terminal event, released once the run has ended, with
-    /// any kept results joined ahead of a final `Done`.
+    /// A live message went to the agent: its answer is a reply of its own,
+    /// never a repeat of one posted before.
+    fn message_sent(&mut self) {
+        self.last_reply = None;
+    }
+
+    /// The run's final terminal event, released once the run has ended.
     fn finish(&mut self) -> Option<AgentEvent> {
-        let kept = std::mem::take(&mut self.kept);
         match self.held.take()? {
+            // Sessions: every answer already went out as a `TurnReply`.
             AgentEvent::Done {
-                result,
+                cost_usd, usage, ..
+            } if self.join_turns => Some(AgentEvent::Done {
+                result: String::new(),
                 cost_usd,
                 usage,
-            } if !kept.is_empty() => {
-                // A still-kept held result is already the last of `kept`.
-                let mut parts = kept;
-                let duplicate = parts
-                    .last()
-                    .is_some_and(|last| last.trim() == result.trim());
-                if !self.held_kept && !is_blank_reply(&result) && !duplicate {
-                    parts.push(result);
-                }
-                Some(AgentEvent::Done {
-                    result: parts.join(TURN_REPLY_SEPARATOR),
-                    cost_usd,
-                    usage,
-                })
-            }
+            }),
             // Write run whose last turn only acknowledged a wake-up: release
             // the earlier answer, with this turn's usage and cumulative cost.
             AgentEvent::Done {
@@ -1010,7 +1010,8 @@ const EXIT_DRAIN: Duration = Duration::from_secs(2);
 
 /// Read the NDJSON stream to completion, forwarding normalized events. The run's
 /// `Done`/`Error` is sent only at the end — earlier `result` lines are interim
-/// turns (see [`TurnGate`]). The end is stdout EOF, `claude` exiting, or
+/// turns (see [`TurnGate`]; a session gets each turn's answer at once as a
+/// `TurnReply`). The end is stdout EOF, `claude` exiting, or
 /// `grace` of silence after a turn's result ([`HELD_RESULT_GRACE`], or
 /// [`SESSION_HELD_RESULT_GRACE`] for sessions). Reacts to Cancel by killing the
 /// child. A session run (`live`) writes `Message` controls to the agent's
@@ -1048,7 +1049,8 @@ async fn pump(
     // Holds an ExitPlanMode plan until its approve/reject verdict is known.
     let mut gate = PlanGate::default();
     // Holds each turn's result until the run ends: sessions (the only runs
-    // with live input) join every turn's answer, other runs keep the last.
+    // with live input) post every turn's answer as it comes, other runs keep
+    // the last.
     let mut limit = LimitWatch::default();
     let mut turns = TurnGate {
         join_turns: live.is_some(),
@@ -1116,7 +1118,7 @@ async fn pump(
         // them) are held until the end, so none pass here.
         let passed = turns.hold(events);
         if late_message {
-            turns.keep_held();
+            turns.expect_message_turn();
         }
         for evt in gate.gate(line, passed) {
             *last_sent = Instant::now();
@@ -1170,6 +1172,9 @@ async fn pump(
                         Some(l) => l.send(&text, now).await,
                         None => (false, None),
                     };
+                    if ok {
+                        turns.message_sent();
+                    }
                     let _ = accepted.send(ok);
                     if let Some(note) = note {
                         last_sent = Instant::now();
@@ -1934,37 +1939,22 @@ mod tests {
     }
 
     // A result read while a live message was unechoed answered the turn
-    // before it: it is joined ahead of the reply to the late message, and the
-    // agent picking that message up is not taken for a background resumption.
+    // before it: its answer goes out at once, the reply to the late message
+    // follows as its own, and the agent picking that message up is not taken
+    // for a background resumption.
     #[test]
-    fn turn_gate_keeps_a_result_read_before_a_late_live_message() {
-        let mut turns = TurnGate::default();
+    fn turn_gate_posts_a_result_read_before_a_late_live_message() {
+        let mut turns = session_gate();
         let first = r#"{"type":"result","subtype":"success","is_error":false,"result":"main answer","total_cost_usd":0.1}"#;
         let next = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"on it"}]}}"#;
         let second = r#"{"type":"result","subtype":"success","is_error":false,"result":"steer reply","total_cost_usd":0.2}"#;
-        assert!(turns.hold(parse_claude_line(first).unwrap()).is_empty());
-        turns.keep_held();
+        let mut posted = replies(&turns.hold(parse_claude_line(first).unwrap()));
+        turns.expect_message_turn();
         let passed = turns.hold(parse_claude_line(next).unwrap());
         assert_eq!(resumed_notes(&passed), 0);
-        assert!(turns.hold(parse_claude_line(second).unwrap()).is_empty());
-        match turns.finish() {
-            Some(AgentEvent::Done { result, .. }) => {
-                assert_eq!(
-                    result,
-                    format!("main answer{TURN_REPLY_SEPARATOR}steer reply")
-                )
-            }
-            other => panic!("expected Done, got {other:?}"),
-        }
-
-        // No later result (the message was never handled): the kept one stands.
-        let mut turns = TurnGate::default();
-        turns.hold(parse_claude_line(first).unwrap());
-        turns.keep_held();
-        match turns.finish() {
-            Some(AgentEvent::Done { result, .. }) => assert_eq!(result, "main answer"),
-            other => panic!("expected Done, got {other:?}"),
-        }
+        posted.extend(replies(&turns.hold(parse_claude_line(second).unwrap())));
+        assert_eq!(posted, ["main answer", "steer reply"]);
+        assert_eq!(finished_text(&mut turns), "");
     }
 
     fn result_line(text: &str, cost: f64) -> String {
@@ -1997,26 +1987,49 @@ mod tests {
         }
     }
 
+    /// The `TurnReply` texts among `events`.
+    fn replies(events: &[AgentEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TurnReply { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Hold each line's events in a session gate, collecting the replies
+    /// posted on the way.
+    fn session_replies(turns: &mut TurnGate, lines: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in lines {
+            out.extend(replies(&turns.hold(parse_claude_line(line).unwrap_or_default())));
+        }
+        out
+    }
+
     // A session agent answered, then a background subagent woke it and it
-    // answered again: both answers reach the reply, in order.
+    // answered again: each answer is posted as its turn ends, and the run's
+    // end only carries the cost and usage.
     #[test]
-    fn turn_gate_joins_each_turn_result_in_sessions() {
+    fn turn_gate_posts_each_turn_result_in_sessions() {
         let mut turns = session_gate();
-        turns.hold(parse_claude_line(&result_line("first answer", 0.1)).unwrap());
-        turns.hold(vec![AgentEvent::Progress {
+        let first = turns.hold(parse_claude_line(&result_line("first answer", 0.1)).unwrap());
+        assert_eq!(replies(&first), ["first answer"]);
+        assert!(turns.is_holding(), "the run's end is still held");
+        let back = turns.hold(vec![AgentEvent::Progress {
             text: "back".into(),
         }]);
-        turns.hold(parse_claude_line(&result_line("follow-up", 0.2)).unwrap());
+        assert_eq!(resumed_notes(&back), 1);
+        let second = turns.hold(parse_claude_line(&result_line("follow-up", 0.2)).unwrap());
+        assert_eq!(replies(&second), ["follow-up"]);
         match turns.finish() {
             Some(AgentEvent::Done {
                 result,
                 usage,
                 cost_usd,
             }) => {
-                assert_eq!(
-                    result,
-                    format!("first answer{TURN_REPLY_SEPARATOR}follow-up")
-                );
+                assert_eq!(result, "", "every answer already went out");
                 assert_eq!(usage.input_tokens, 20, "usage summed over both turns");
                 assert_eq!(cost_usd, 0.2, "cumulative cost: the last wins");
             }
@@ -2116,79 +2129,111 @@ mod tests {
     #[test]
     fn turn_gate_skips_empty_and_repeated_turn_results() {
         let mut turns = session_gate();
-        turns.hold(parse_claude_line(&result_line("  ", 0.1)).unwrap());
-        turns.hold(parse_claude_line(&result_line("answer", 0.2)).unwrap());
-        assert_eq!(finished_text(&mut turns), "answer");
+        let posted = session_replies(
+            &mut turns,
+            &[result_line("  ", 0.1), result_line("answer", 0.2)],
+        );
+        assert_eq!(posted, ["answer"]);
 
         let mut turns = session_gate();
-        turns.hold(parse_claude_line(&result_line("answer", 0.1)).unwrap());
-        turns.hold(parse_claude_line(&result_line("answer\n", 0.2)).unwrap());
-        assert_eq!(finished_text(&mut turns), "answer\n");
+        let posted = session_replies(
+            &mut turns,
+            &[result_line("answer", 0.1), result_line("answer\n", 0.2)],
+        );
+        assert_eq!(posted, ["answer"]);
 
-        // An empty last turn adds no trailing separator.
         let mut turns = session_gate();
-        turns.hold(parse_claude_line(&result_line("answer", 0.1)).unwrap());
-        turns.hold(parse_claude_line(&result_line("", 0.2)).unwrap());
-        assert_eq!(finished_text(&mut turns), "answer");
+        let posted = session_replies(
+            &mut turns,
+            &[result_line("answer", 0.1), result_line("", 0.2)],
+        );
+        assert_eq!(posted, ["answer"]);
+        assert_eq!(finished_text(&mut turns), "");
     }
 
-    // A turn that only posted a status line isn't an answer worth joining.
+    // An answer to a live message is posted even when it repeats an earlier
+    // reply word for word; a repeat within the same exchange still isn't.
+    #[test]
+    fn turn_gate_posts_a_repeated_answer_to_a_new_message() {
+        let mut turns = session_gate();
+        let mut posted = session_replies(&mut turns, &[result_line("Done.", 0.1)]);
+        turns.message_sent();
+        posted.extend(session_replies(
+            &mut turns,
+            &[result_line("Done.", 0.2), result_line("Done.", 0.3)],
+        ));
+        assert_eq!(posted, ["Done.", "Done."]);
+
+        let mut turns = session_gate();
+        let mut posted = session_replies(&mut turns, &[result_line("OK", 0.1)]);
+        turns.expect_message_turn();
+        posted.extend(session_replies(&mut turns, &[result_line("OK", 0.2)]));
+        assert_eq!(posted, ["OK", "OK"]);
+    }
+
+    // A turn that only posted a status line isn't an answer worth posting.
     #[test]
     fn turn_gate_skips_status_only_turn_results() {
         let mut turns = session_gate();
-        turns.hold(parse_claude_line(&result_line("usine-status: waiting", 0.1)).unwrap());
-        turns.hold(parse_claude_line(&result_line("real answer", 0.2)).unwrap());
-        assert_eq!(finished_text(&mut turns), "real answer");
-
-        let mut turns = session_gate();
-        turns.hold(parse_claude_line(&result_line("usine-status: waiting", 0.1)).unwrap());
-        turns.keep_held();
-        turns.hold(parse_claude_line(&result_line("steer reply", 0.2)).unwrap());
-        assert_eq!(finished_text(&mut turns), "steer reply");
+        let posted = session_replies(
+            &mut turns,
+            &[
+                result_line("usine-status: waiting", 0.1),
+                result_line("real answer", 0.2),
+            ],
+        );
+        assert_eq!(posted, ["real answer"]);
     }
 
-    // A late live message and a background wake in one session run: each
-    // answer appears once, in order.
+    // After a late live message, the agent picking it up isn't announced as
+    // resuming after background work; a later background wake still is.
     #[test]
-    fn turn_gate_joins_steer_and_background_turns_once_each() {
+    fn turn_gate_message_turn_is_not_a_background_resume() {
         let mut turns = session_gate();
-        turns.hold(parse_claude_line(&result_line("main answer", 0.1)).unwrap());
-        turns.keep_held();
-        turns.hold(parse_claude_line(&result_line("steer reply", 0.2)).unwrap());
-        turns.hold(vec![AgentEvent::Progress {
+        let mut posted =
+            replies(&turns.hold(parse_claude_line(&result_line("main answer", 0.1)).unwrap()));
+        turns.expect_message_turn();
+        let pickup = turns.hold(vec![AgentEvent::Progress {
+            text: "on it".into(),
+        }]);
+        assert_eq!(resumed_notes(&pickup), 0);
+        posted.extend(replies(
+            &turns.hold(parse_claude_line(&result_line("steer reply", 0.2)).unwrap()),
+        ));
+        let wake = turns.hold(vec![AgentEvent::Progress {
             text: "back".into(),
         }]);
-        turns.hold(parse_claude_line(&result_line("subagent report", 0.3)).unwrap());
-        assert_eq!(
-            finished_text(&mut turns),
-            ["main answer", "steer reply", "subagent report"].join(TURN_REPLY_SEPARATOR)
-        );
-
-        // The late message's result arrives after a background wake's.
-        let mut turns = session_gate();
-        turns.hold(parse_claude_line(&result_line("interim", 0.1)).unwrap());
-        turns.hold(parse_claude_line(&result_line("main answer", 0.2)).unwrap());
-        turns.keep_held();
-        turns.hold(parse_claude_line(&result_line("steer reply", 0.3)).unwrap());
-        assert_eq!(
-            finished_text(&mut turns),
-            ["interim", "main answer", "steer reply"].join(TURN_REPLY_SEPARATOR)
-        );
+        assert_eq!(resumed_notes(&wake), 1);
+        posted.extend(replies(
+            &turns.hold(parse_claude_line(&result_line("subagent report", 0.3)).unwrap()),
+        ));
+        assert_eq!(posted, ["main answer", "steer reply", "subagent report"]);
+        assert_eq!(finished_text(&mut turns), "");
     }
 
-    // The recorded two-result run: a session keeps the interim turn ahead of
-    // the real answer.
+    // Card runs never post per-turn replies.
     #[test]
-    fn turn_gate_joins_the_fixture_turns_in_sessions() {
+    fn turn_gate_card_runs_post_no_turn_replies() {
+        let mut turns = TurnGate::default();
+        let posted = session_replies(
+            &mut turns,
+            &[result_line("first", 0.1), result_line("second", 0.2)],
+        );
+        assert!(posted.is_empty());
+        assert_eq!(finished_text(&mut turns), "second");
+    }
+
+    // The recorded two-result run: a session posts the interim turn, then the
+    // real answer.
+    #[test]
+    fn turn_gate_posts_the_fixture_turns_in_sessions() {
         let text = std::fs::read_to_string(fixture_path("claude_task_events.ndjson")).unwrap();
         let mut turns = session_gate();
-        for line in text.lines() {
-            turns.hold(parse_claude_line(line).unwrap_or_default());
-        }
-        let result = finished_text(&mut turns);
-        let parts: Vec<&str> = result.split(TURN_REPLY_SEPARATOR).collect();
-        assert_eq!(parts.len(), 2, "{result}");
-        assert!(parts[1].starts_with("DONE"), "{result}");
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let posted = session_replies(&mut turns, &lines);
+        assert_eq!(posted.len(), 2, "{posted:?}");
+        assert!(posted[1].starts_with("DONE"), "{posted:?}");
+        assert_eq!(finished_text(&mut turns), "");
     }
 
     const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"final answer","total_cost_usd":0.1}"#;
@@ -2406,7 +2451,12 @@ mod tests {
             .unwrap();
         let events: Vec<AgentEvent> = events.collect().await;
         assert!(
-            matches!(events.last(), Some(AgentEvent::Done { result, .. }) if result.ends_with("final answer")),
+            replies(&events).last().is_some_and(|r| r == "final answer"),
+            "{:?}",
+            kinds(&events)
+        );
+        assert!(
+            matches!(events.last(), Some(AgentEvent::Done { result, .. }) if result.is_empty()),
             "{:?}",
             kinds(&events)
         );
@@ -2503,8 +2553,16 @@ mod tests {
         task.await.unwrap();
     }
 
+    /// The run ended on "final answer": a card run's `Done` carries it, a
+    /// session's came as its last `TurnReply`, ahead of an empty `Done`.
     fn final_done(events: &[AgentEvent]) -> bool {
-        matches!(events.last(), Some(AgentEvent::Done { result, .. }) if result == "final answer")
+        match events.last() {
+            Some(AgentEvent::Done { result, .. }) if result.is_empty() => {
+                replies(events).last().is_some_and(|r| r == "final answer")
+            }
+            Some(AgentEvent::Done { result, .. }) => result == "final answer",
+            _ => false,
+        }
     }
 
     // `claude` exited but a background grandchild still holds stdout: the run

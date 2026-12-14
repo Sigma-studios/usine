@@ -43,6 +43,9 @@ pub(crate) fn section_of(s: &Session) -> Section {
         Section::NeedsYou
     } else if s.is_not_started() {
         Section::NotStarted
+    } else if s.is_running() && s.awaiting_background && s.unread {
+        // Replied while its background agents work: a reply to read.
+        Section::Unread
     } else if s.is_running() {
         Section::Running
     } else if s.unread {
@@ -396,6 +399,21 @@ mod tests {
             section_of(&session(SessionStatus::Finished, false, false, 0)),
             Section::Earlier
         );
+    }
+
+    // A live run that replied while its background agents work is a reply
+    // to read; once read, it is back with the running ones.
+    #[test]
+    fn a_reply_while_background_agents_work_reads_as_unread() {
+        let mut s = session(SessionStatus::Running, true, false, 0);
+        s.awaiting_background = true;
+        assert_eq!(section_of(&s), Section::Unread);
+        s.unread = false;
+        assert_eq!(section_of(&s), Section::Running);
+        // Unread while working (no reply waiting) stays Running.
+        let mut busy = session(SessionStatus::Running, true, false, 0);
+        busy.awaiting_background = false;
+        assert_eq!(section_of(&busy), Section::Running);
     }
 
     #[test]

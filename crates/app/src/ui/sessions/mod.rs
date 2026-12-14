@@ -62,6 +62,12 @@ pub(crate) fn ago(ts: i64, now: i64) -> String {
 /// The list/sidebar dot for one session, in the sidebar's four-state scheme.
 pub(crate) fn session_dot(s: &Session) -> &'static str {
     match &s.status {
+        // Replied while its background agents work: a reply to read.
+        SessionStatus::Running
+            if s.awaiting_background && s.unread && !s.archived && !s.blocked =>
+        {
+            "proj-dot"
+        }
         SessionStatus::Running => "proj-dot working",
         _ if s.archived || s.blocked => "proj-dot idle",
         SessionStatus::NeedsAnswer(_) => "proj-dot urgent",

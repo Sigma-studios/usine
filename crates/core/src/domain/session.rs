@@ -294,6 +294,12 @@ pub struct Session {
     /// [`Session::cut_off_stalled`]); cleared by the user's next message.
     #[serde(default)]
     pub last_cutoff: Option<CutOffRound>,
+    /// The agent replied and sits between turns while only its background
+    /// agents still work; the run is still live (Stop, live messages), but
+    /// the session reads as idle rather than busy. Cleared once the agent
+    /// picks up again and on every status change.
+    #[serde(default)]
+    pub awaiting_background: bool,
 }
 
 impl Session {
@@ -332,6 +338,7 @@ impl Session {
             queued: Vec::new(),
             bg_tasks: Vec::new(),
             last_cutoff: None,
+            awaiting_background: false,
         }
     }
 
@@ -482,6 +489,8 @@ impl Session {
             self.status_note = None;
             self.archived = false;
         }
+        // Any status change ends the wait between a live run's turns.
+        self.awaiting_background = false;
         self.status = next;
         Ok(())
     }
@@ -506,7 +515,42 @@ impl Session {
         self.last_cutoff = None;
         self.bg_tasks.clear();
         self.unread = false;
+        self.awaiting_background = false;
         Ok(files)
+    }
+
+    /// The background tasks still at work for the agent: its own subagents
+    /// and commands (not a subagent's own commands).
+    pub fn running_bg_tasks(&self) -> usize {
+        self.bg_tasks
+            .iter()
+            .filter(|t| t.parent.is_none() && t.status == BgTaskStatus::Running)
+            .count()
+    }
+
+    /// The agent's own background work still going, as the live strip and
+    /// the "Replied" notification name it: "2 background agents", or
+    /// "3 background tasks" once a command runs among them. Counts what
+    /// [`Session::running_bg_tasks`] counts; `None` when nothing runs.
+    pub fn running_bg_summary(&self) -> Option<String> {
+        let n = self.running_bg_tasks();
+        if n == 0 {
+            return None;
+        }
+        let agents = self
+            .bg_tasks
+            .iter()
+            .filter(|t| {
+                t.parent.is_none()
+                    && t.kind == BgTaskKind::Agent
+                    && t.status == BgTaskStatus::Running
+            })
+            .count();
+        let what = if agents == n { "agent" } else { "task" };
+        Some(format!(
+            "{n} background {what}{}",
+            if n == 1 { "" } else { "s" }
+        ))
     }
 }
 
@@ -1264,6 +1308,27 @@ mod tests {
         let ids = vec!["c".to_string()];
         assert_eq!(s.lost_agents(&ids).len(), 1);
         assert_eq!(s.lost_agents(&ids)[0].id, "a");
+    }
+
+    // The strip and the "Replied" ping count the agent's own work only (not
+    // a subagent's nested agents or commands), and call it agents only while
+    // nothing else runs among it.
+    #[test]
+    fn running_bg_summary_counts_top_level_work() {
+        let mut s = session();
+        assert_eq!(s.running_bg_summary(), None);
+        s.apply_task(&started("a", None, BgTaskKind::Agent, "Build"));
+        s.apply_task(&started("n", Some("a"), BgTaskKind::Agent, "Nested"));
+        s.apply_task(&started("c", Some("a"), BgTaskKind::Command, "cargo test"));
+        assert_eq!(s.running_bg_summary().as_deref(), Some("1 background agent"));
+        s.apply_task(&started("b", None, BgTaskKind::Agent, "Docs"));
+        assert_eq!(s.running_bg_summary().as_deref(), Some("2 background agents"));
+        s.apply_task(&started("srv", None, BgTaskKind::Command, "dev server"));
+        assert_eq!(s.running_bg_summary().as_deref(), Some("3 background tasks"));
+        for id in ["a", "b", "srv"] {
+            s.apply_task(&status(id, BgTaskStatus::Completed));
+        }
+        assert_eq!(s.running_bg_summary(), None);
     }
 
     #[test]

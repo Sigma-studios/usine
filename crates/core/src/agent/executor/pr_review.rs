@@ -1842,6 +1842,7 @@ fn handle_review_event(
         // background-agent tools, so no task events arrive.
         AgentEvent::Done { .. }
         | AgentEvent::Task(_)
+        | AgentEvent::TurnReply { .. }
         | AgentEvent::PlanUsage { .. }
         | AgentEvent::RunCost { .. } => {}
         // `run_review_actor` continues a `LimitReached` before it gets here;

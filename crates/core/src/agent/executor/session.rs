@@ -346,6 +346,9 @@ impl Executor {
         // turn ended meanwhile.
         if let Ok(session) = self.store.mutate_session(id, |s| {
             s.push_turn(SessionTurn::new(SessionTurnKind::User, shown));
+            // The agent has a message to answer: it is no longer just
+            // waiting on its background agents.
+            s.awaiting_background = false;
             Ok(())
         }) {
             self.emit_session(session);
@@ -982,6 +985,17 @@ struct SessionRun {
     session_runs: RunMap,
 }
 
+/// The agent is at work again after a reply: the session no longer reads as
+/// idle between turns.
+fn clear_awaiting(store: &Store, evt_tx: &UnboundedSender<ExecutorEvent>, id: Uuid) {
+    if let Ok(s) = store.mutate_session(id, |s| {
+        s.awaiting_background = false;
+        Ok(())
+    }) {
+        let _ = evt_tx.unbounded_send(ExecutorEvent::session_updated(s));
+    }
+}
+
 fn is_current(runs: &RunMap, id: Uuid, run_id: Uuid) -> bool {
     lock(runs)
         .get(&id)
@@ -1024,6 +1038,12 @@ async fn run_session_actor(run: SessionRun) {
     > = std::collections::HashMap::new();
     let mut progress_held: std::collections::HashMap<String, TaskEvent> =
         std::collections::HashMap::new();
+    // Whether a turn's answer was already posted as a reply this run
+    // (`TurnReply`): the run's final `Done` then only settles it.
+    let mut replied = false;
+    // Mirrors the session's `awaiting_background`, so clearing it costs a
+    // write only when it is set.
+    let mut awaiting = false;
     loop {
         let evt = if interactive {
             match events.next().await {
@@ -1064,6 +1084,11 @@ async fn run_session_actor(run: SessionRun) {
             }
             AgentEvent::Progress { text } => {
                 saw_output = true;
+                // The agent is at work again (resumed, or picked up a
+                // message): no longer idle between turns.
+                if std::mem::take(&mut awaiting) {
+                    clear_awaiting(&store, &evt_tx, id);
+                }
                 // Thinking is logged, but never speaks for the run's status.
                 let thinking = text.starts_with(THINKING_PROGRESS_PREFIX);
                 let note = match last_status_line(&text) {
@@ -1166,6 +1191,34 @@ async fn run_session_actor(run: SessionRun) {
                 let _ = evt_tx.unbounded_send(ExecutorEvent::session_updated(s));
             }
             AgentEvent::PlanReady { plan: p } => plan = Some(p),
+            // A turn ended with an answer while the run goes on (background
+            // agents, live messages): it is a reply now, not at the run's end.
+            AgentEvent::TurnReply { text } => {
+                saw_output = true;
+                let text = strip_status_lines(&text);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                // Only background work keeps the run going past this reply
+                // for long: the agent then waits on it (and on you). A plain
+                // turn's run ends in a moment, and that end is its ping.
+                let mut waits = false;
+                let updated = store.mutate_session(id, |s| {
+                    if s.is_running() {
+                        s.push_turn(SessionTurn::new(SessionTurnKind::Agent, text.trim()));
+                        waits = s.running_bg_tasks() > 0;
+                        s.awaiting_background = waits;
+                        s.status_note = None;
+                        s.unread = true;
+                    }
+                    Ok(())
+                });
+                replied = true;
+                awaiting = waits;
+                if let Ok(s) = updated {
+                    let _ = evt_tx.unbounded_send(ExecutorEvent::session_updated(s));
+                }
+            }
             AgentEvent::NeedsInput {
                 request_id,
                 question,
@@ -1176,6 +1229,8 @@ async fn run_session_actor(run: SessionRun) {
                     question: question.clone(),
                     options,
                 };
+                // The transition clears the session's flag.
+                awaiting = false;
                 let updated = store.mutate_session(id, |s| {
                     s.apply(SessionTransition::NeedsInput(iv))?;
                     if !interactive {
@@ -1202,7 +1257,9 @@ async fn run_session_actor(run: SessionRun) {
                 result, cost_usd, ..
             } => {
                 let result = strip_status_lines(&result);
-                let text = if result.trim().is_empty() {
+                // A run whose answers all went out as replies ends on an
+                // empty result: its draft plan isn't a further answer.
+                let text = if result.trim().is_empty() && !replied {
                     plan.take().unwrap_or_default()
                 } else {
                     result
@@ -1221,14 +1278,22 @@ async fn run_session_actor(run: SessionRun) {
                     let mut reply = text.trim().to_string();
                     if stalled {
                         let n = lost.len();
+                        if !reply.is_empty() {
+                            reply.push_str("\n\n---\n");
+                        }
                         reply.push_str(&format!(
-                            "\n\n---\n⚠ {n} background agent{} cut off again with no progress — \
+                            "⚠ {n} background agent{} cut off again with no progress — \
                              auto-resume paused. Send a message to have the agent pick {} up.",
                             if n == 1 { "" } else { "s" },
                             if n == 1 { "it" } else { "them" },
                         ));
                     }
-                    s.push_turn(SessionTurn::new(SessionTurnKind::Agent, reply.trim()));
+                    // Replies already posted are the answer; an empty one
+                    // here would read "finished without a reply".
+                    let pushed = !replied || !reply.trim().is_empty();
+                    if pushed {
+                        s.push_turn(SessionTurn::new(SessionTurnKind::Agent, reply.trim()));
+                    }
                     s.cost += Cost::from_usd(cost_usd);
                     let queued = s.take_queued();
                     let keep: Vec<&str> = lost.iter().map(|t| t.id.as_str()).collect();
@@ -1245,7 +1310,10 @@ async fn run_session_actor(run: SessionRun) {
                         notice = Some((lost.len(), text));
                         next = Some(queued);
                     } else if queued.is_empty() {
-                        s.unread = true;
+                        // A reply already posted (and maybe read) isn't new.
+                        if pushed {
+                            s.unread = true;
+                        }
                     } else {
                         s.apply(SessionTransition::StartTurn)?;
                         // The queued messages are the user's turn: the guard

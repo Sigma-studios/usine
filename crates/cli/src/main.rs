@@ -842,6 +842,8 @@ async fn real_plan(dir: PathBuf, task: String) -> anyhow::Result<()> {
             AgentEvent::NeedsInput { question, .. } => println!("   ? {question}"),
             // Card-mode runs deny the background-agent tools.
             AgentEvent::Task(_) => {}
+            // Only session runs emit it.
+            AgentEvent::TurnReply { .. } => {}
             // Plan billing telemetry: nothing to print.
             AgentEvent::PlanUsage { .. } | AgentEvent::RunCost { .. } => {}
             AgentEvent::PlanReady { plan } => {

@@ -464,6 +464,10 @@ async fn simulate(
                     }
                 }
             }
+            if steerable && prompt.contains("[bg-reply]") {
+                simulate_bg_reply(&prompt, &evt_tx, &mut ctl_rx).await;
+                return;
+            }
             simulate_bg_tasks(&prompt, &evt_tx).await;
             let first_line = prompt
                 .lines()
@@ -611,6 +615,101 @@ mod tests {
             }
         }
     }
+}
+
+/// `[bg-reply]` (a Claude session): the agent replies while a background
+/// subagent keeps working, replies to live messages sent meanwhile, and
+/// replies again once the subagent reports — each a turn's
+/// [`AgentEvent::TurnReply`], with a final `Done` that carries no answer, the
+/// way the Claude provider sends a session's turns. `[slow]` stretches the
+/// subagent's work to about 20 s, long enough to chat by hand.
+async fn simulate_bg_reply(
+    prompt: &str,
+    evt_tx: &mpsc::UnboundedSender<AgentEvent>,
+    ctl_rx: &mut mpsc::UnboundedReceiver<RunControl>,
+) {
+    let step = Duration::from_millis(if prompt.contains("[slow]") { 5000 } else { 400 });
+    let emit = |e: AgentEvent| {
+        let _ = evt_tx.unbounded_send(e);
+    };
+    let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    emit(AgentEvent::Task(TaskEvent::Started {
+        id: id.clone(),
+        parent: None,
+        kind: BgTaskKind::Agent,
+        description: "Research the question".into(),
+        subagent_type: Some("general-purpose".into()),
+        backgrounded: true,
+    }));
+    emit(AgentEvent::TurnReply {
+        text: "I've started a background agent to dig into this; I'll report back when it's \
+               done. Feel free to keep chatting meanwhile."
+            .into(),
+    });
+    for n in 1..=4u64 {
+        let pause = tokio::time::sleep(step);
+        tokio::pin!(pause);
+        loop {
+            tokio::select! {
+                _ = &mut pause => break,
+                ctl = ctl_rx.next() => match ctl {
+                    Some(RunControl::Message { text, accepted, .. }) => {
+                        let _ = accepted.send(true);
+                        emit(AgentEvent::Progress {
+                            text: format!("↪ picked up: {text}"),
+                        });
+                        // A real reply takes a moment: it lands after the
+                        // message is recorded.
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        emit(AgentEvent::TurnReply {
+                            text: format!(
+                                "Noted: \"{}\". The background agent is still at it; I'll \
+                                 fold this in when it reports.",
+                                text.trim()
+                            ),
+                        });
+                    }
+                    Some(RunControl::Cancel) | None => {
+                        emit(AgentEvent::Error {
+                            message: "run cancelled".into(),
+                        });
+                        return;
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
+        emit(AgentEvent::Task(TaskEvent::Progress {
+            id: id.clone(),
+            last_tool: Some("Read".into()),
+            summary: Some(format!("Reading sources ({n} of 4)")),
+            tool_uses: Some(n),
+        }));
+    }
+    emit(AgentEvent::Task(TaskEvent::Status {
+        id,
+        status: BgTaskStatus::Completed,
+        reason: None,
+        summary: Some("Found the answer".into()),
+        tool_uses: None,
+    }));
+    emit(AgentEvent::Progress {
+        text: "Previous turn ended; agent resumed after background work".into(),
+    });
+    emit(AgentEvent::Progress {
+        text: "The background agent reported back; writing it up.".into(),
+    });
+    emit(AgentEvent::TurnReply {
+        text: "The background agent finished: everything checks out, no changes needed.".into(),
+    });
+    emit(AgentEvent::Done {
+        result: String::new(),
+        cost_usd: 0.03,
+        usage: Usage {
+            input_tokens: 2_000,
+            output_tokens: 400,
+        },
+    });
 }
 
 /// The background-agent scenarios of a simulated session turn, picked by a

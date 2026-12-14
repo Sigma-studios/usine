@@ -48,6 +48,11 @@ pub enum AgentEvent {
     },
     /// A plan-mode run produced a plan and is awaiting approval.
     PlanReady { plan: String },
+    /// A session turn's answer, sent when its `result` arrives; the run goes
+    /// on (the CLI keeps the process alive for background work and live
+    /// messages). Only session runs emit it; their final `Done` then carries
+    /// just the run's cost and usage.
+    TurnReply { text: String },
     /// The run finished successfully.
     Done {
         result: String,

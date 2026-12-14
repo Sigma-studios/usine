@@ -895,7 +895,7 @@ impl AppState {
             .sessions
             .peek()
             .get(&session.id)
-            .map(|s| s.status.clone());
+            .map(crate::notify::PrevSession::of);
         let watching = self.is_watching_session(session.id);
         if let Some((subtitle, body)) =
             crate::notify::session_notification(previous.as_ref(), &session)

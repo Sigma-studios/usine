@@ -1470,6 +1470,12 @@ button.change-path.link:hover { color: var(--accent); text-decoration: underline
 .turn-working .status-note-age { white-space: nowrap; }
 .turn-live { display: flex; flex-direction: column; gap: 6px; }
 .turn-live .turn-working { padding-top: 0; }
+/* Replied; only background agents still work — calm, no spinner. */
+.turn-waiting { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; padding-top: 0; }
+.turn-waiting .waiting-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: none;
+  background: var(--green); opacity: 0.8;
+}
 /* The agent's work between two of your messages, under the message. */
 .work-section {
   display: flex; flex-direction: column; gap: 4px; margin: 0 12px;
