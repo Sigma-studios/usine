@@ -444,7 +444,7 @@ async fn simulate(
                     tokio::select! {
                         _ = &mut pause => break,
                         ctl = ctl_rx.next() => match ctl {
-                            Some(RunControl::Message { text, accepted }) => {
+                            Some(RunControl::Message { text, accepted, .. }) => {
                                 let _ = accepted.send(steerable);
                                 if steerable {
                                     emit!(AgentEvent::Progress {

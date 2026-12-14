@@ -462,7 +462,12 @@ impl Executor {
                         e.to_string(),
                     ));
                 }
-            } else if matches!(cmd, ExecutorCommand::SendSessionMessage { .. }) {
+            } else if matches!(
+                cmd,
+                // A wrap-up rides the same lane so it reaches the agent after
+                // any message sent before it.
+                ExecutorCommand::SendSessionMessage { .. } | ExecutorCommand::WrapUpSession { .. }
+            ) {
                 let ticket = self.next_arrival();
                 Arc::clone(&self).enqueue_session_message(ticket, cmd);
             } else {
@@ -1061,13 +1066,16 @@ impl Executor {
                 self.create_session(id, folder, provider, spec, access, prompt, start)
                     .await
             }
-            ExecutorCommand::SendSessionMessage { session_id, text } => {
-                self.send_session_message(session_id, text).await
-            }
+            ExecutorCommand::SendSessionMessage {
+                session_id,
+                text,
+                now,
+            } => self.send_session_message(session_id, text, now).await,
             ExecutorCommand::AnswerSession { session_id, text } => {
                 self.answer_session(session_id, text).await
             }
             ExecutorCommand::CancelSession { session_id } => self.cancel_session(session_id),
+            ExecutorCommand::WrapUpSession { session_id } => self.wrap_up_session(session_id).await,
             ExecutorCommand::ClearSession { session_id } => self.clear_session(session_id),
             ExecutorCommand::RetrySession { session_id } => self.retry_session(session_id).await,
             ExecutorCommand::UnqueueSessionMessage { session_id, ts } => {

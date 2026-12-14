@@ -115,6 +115,11 @@ pub enum RunControl {
     /// sender — and the caller queues it for the next turn instead.
     Message {
         text: String,
+        /// Push it in now (the CLI's "send now"): what the turn waits on — a
+        /// long command, a subagent — moves to the background so the agent
+        /// takes the message at once, rather than at its next step. Runs that
+        /// can't fall back to the next step.
+        now: bool,
         accepted: futures::channel::oneshot::Sender<bool>,
     },
     /// Ask the agent to stop the current turn.
@@ -747,6 +752,9 @@ pub enum ExecutorCommand {
     SendSessionMessage {
         session_id: Uuid,
         text: String,
+        /// For a running Claude turn: push it in now rather than at the
+        /// agent's next step (see [`RunControl::Message`]).
+        now: bool,
     },
     /// Answer the session's pending question.
     AnswerSession {
@@ -755,6 +763,11 @@ pub enum ExecutorCommand {
     },
     /// Stop the running turn (or drop the pending question).
     CancelSession {
+        session_id: Uuid,
+    },
+    /// Ask the running agent to finish its current step, start nothing new,
+    /// sum up and end its turn — a soft stop, unlike [`Self::CancelSession`].
+    WrapUpSession {
         session_id: Uuid,
     },
     /// Wipe an idle session's conversation so the next message starts a fresh
@@ -871,6 +884,7 @@ impl ExecutorCommand {
             ExecutorCommand::SendSessionMessage { session_id, .. }
             | ExecutorCommand::AnswerSession { session_id, .. }
             | ExecutorCommand::CancelSession { session_id }
+            | ExecutorCommand::WrapUpSession { session_id }
             | ExecutorCommand::ClearSession { session_id }
             | ExecutorCommand::RetrySession { session_id }
             | ExecutorCommand::UnqueueSessionMessage { session_id, .. }

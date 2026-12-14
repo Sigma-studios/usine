@@ -999,8 +999,19 @@ impl AppState {
         self.sessions.read().values().any(|s| s.is_running())
     }
 
-    pub fn send_session_message(&self, session_id: Uuid, text: String) {
-        self.send(ExecutorCommand::SendSessionMessage { session_id, text });
+    /// `now`: push it into a running Claude turn at once rather than at the
+    /// agent's next step.
+    pub fn send_session_message(&self, session_id: Uuid, text: String, now: bool) {
+        self.send(ExecutorCommand::SendSessionMessage {
+            session_id,
+            text,
+            now,
+        });
+    }
+
+    /// Ask the running agent to finish its step, sum up and end its turn.
+    pub fn wrap_up_session(&self, session_id: Uuid) {
+        self.send(ExecutorCommand::WrapUpSession { session_id });
     }
 
     pub fn answer_session(&self, session_id: Uuid, text: String) {

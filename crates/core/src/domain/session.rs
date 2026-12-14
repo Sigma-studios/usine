@@ -79,6 +79,9 @@ pub enum SessionTurnKind {
     Interrupted,
 }
 
+/// How the transcript shows a "Wrap up" request (the user turn it records).
+pub const WRAP_UP_SHOWN: &str = "Wrap up after this step";
+
 /// One entry of a session's conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTurn {
@@ -392,6 +395,15 @@ impl Session {
             .iter()
             .rev()
             .find(|t| matches!(t.kind, SessionTurnKind::User | SessionTurnKind::Answer))
+    }
+
+    /// The running turn was asked to wrap up ("Wrap up") and the user sent
+    /// nothing since: asking again would only repeat it.
+    pub fn is_wrapping_up(&self) -> bool {
+        self.is_running()
+            && self
+                .last_resendable_turn()
+                .is_some_and(|t| t.kind == SessionTurnKind::User && t.text == WRAP_UP_SHOWN)
     }
 
     /// The last turn of `kind`, if any.

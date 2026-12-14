@@ -389,6 +389,60 @@ fn current_todo(block: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The `capabilities` a `system/init` line advertises; `None` for any other
+/// line. (CLI 2.1.332 lists e.g. `interrupt_send_now_v1` there; an older CLI
+/// sends no list, which reads as empty.)
+pub(crate) fn init_capabilities(line: &str) -> Option<Vec<String>> {
+    if !line.contains("\"init\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("type").and_then(Value::as_str) != Some("system")
+        || v.get("subtype").and_then(Value::as_str) != Some("init")
+    {
+        return None;
+    }
+    Some(
+        v.get("capabilities")
+            .and_then(Value::as_array)
+            .map(|caps| {
+                caps.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// The `send_now` outcome (`delivering`, `stopped`, `nothing_waiting`) of a
+/// `control_response` to one of our requests whose id starts with `prefix`.
+/// The reply's payload sits under `response.response` (success) on CLI
+/// 2.1.332; `response` itself is read too, to be tolerant of the shape.
+pub(crate) fn send_now_reply(line: &str, prefix: &str) -> Option<String> {
+    if !line.contains("control_response") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("type").and_then(Value::as_str) != Some("control_response") {
+        return None;
+    }
+    let outer = v.get("response")?;
+    let id = outer
+        .get("request_id")
+        .or_else(|| v.get("request_id"))
+        .and_then(Value::as_str)?;
+    if !id.starts_with(prefix) {
+        return None;
+    }
+    let outcome = [outer.pointer("/response/send_now"), outer.get("send_now")]
+        .into_iter()
+        .flatten()
+        .find_map(Value::as_str)
+        .map(str::to_string);
+    outcome
+}
+
 /// The text of a user message the CLI echoed back from stdin
 /// (`--replay-user-messages`): it marks the moment the agent took that message.
 /// `None` for anything else, tool results included.
@@ -896,4 +950,28 @@ mod tests {
         assert!(errored_tool_result_ids(approved).is_empty());
         assert!(errored_tool_result_ids(r#"{"type":"assistant"}"#).is_empty());
     }
+
+    #[test]
+    fn init_capabilities_reads_the_list() {
+        let line = r#"{"type":"system","subtype":"init","session_id":"s","capabilities":["a","interrupt_send_now_v1"]}"#;
+        assert_eq!(
+            init_capabilities(line),
+            Some(vec!["a".to_string(), "interrupt_send_now_v1".to_string()])
+        );
+        let plain = r#"{"type":"system","subtype":"init","session_id":"s"}"#;
+        assert_eq!(init_capabilities(plain), Some(vec![]));
+        let other = r#"{"type":"system","subtype":"task_started","task_id":"init"}"#;
+        assert_eq!(init_capabilities(other), None);
+    }
+
+    #[test]
+    fn send_now_reply_reads_our_requests_outcome() {
+        let line = r#"{"type":"control_response","response":{"subtype":"success","request_id":"usine-send-now-3","response":{"send_now":"delivering"}}}"#;
+        assert_eq!(send_now_reply(line, "usine-send-now-").as_deref(), Some("delivering"));
+        let foreign = r#"{"type":"control_response","response":{"subtype":"success","request_id":"x","response":{"send_now":"stopped"}}}"#;
+        assert_eq!(send_now_reply(foreign, "usine-send-now-"), None);
+        let none = r#"{"type":"control_response","response":{"subtype":"success","request_id":"usine-send-now-1","response":{}}}"#;
+        assert_eq!(send_now_reply(none, "usine-send-now-"), None);
+    }
+
 }

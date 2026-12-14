@@ -29,9 +29,9 @@ use crate::error::{CoreError, Result};
 use crate::infra::process::{kill_tree, track_agent};
 
 use super::stream::{
-    errored_tool_result_ids, exit_plan_mode_tool_id, is_rate_limited_result,
+    errored_tool_result_ids, exit_plan_mode_tool_id, init_capabilities, is_rate_limited_result,
     is_usage_limit_message, parse_claude_line, parse_rate_limit_event, replayed_user_text,
-    RateLimitInfo,
+    send_now_reply, RateLimitInfo,
 };
 use super::{AgentProvider, ClaudeAuth, RunConfig, RunHandle, RunMode, SESSION_STATUS_PROMPT};
 
@@ -282,10 +282,22 @@ impl AgentProvider for ClaudeProvider {
 /// the running tool's result) and handled before that turn's `result`; once
 /// stdin closes the process still finishes pending background subagents and
 /// exits. So stdin is closed at a `result` with no written message still
-/// unechoed — that is what lets the process end, and [`TurnGate`] keeps ending
-/// the run at process exit as before. "Finishes" holds only up to the CLI's
-/// background-wait ceiling after the last `result` (10 minutes by default,
-/// raised for sessions by [`cli_env`]); past it the CLI stops the subagents.
+/// unechoed and no top-level background task still running — that is what
+/// lets the process end, and [`TurnGate`] keeps ending the run at process exit
+/// as before. While a background task runs, stdin stays open so a message
+/// still reaches the agent (rather than being queued for after the run); it
+/// closes when the last one ends, or after [`LIVE_IDLE_CLOSE`] of silence.
+/// "Finishes" holds only up to the CLI's background-wait ceiling after the
+/// last `result` (10 minutes by default, raised for sessions by [`cli_env`]);
+/// past it the CLI stops the subagents.
+///
+/// "Send now" (CLI 2.1.332, `@internal`, so only used when `system/init`
+/// advertises [`SEND_NOW_CAPABILITY`]): after the message, an `interrupt`
+/// control request with `send_now: true` asks the CLI to move what the turn
+/// waits on to the background so the turn takes the message in — or, when it
+/// can't, to stop the turn so the message runs as the next one. That stopped
+/// turn ends on an error `result`, which [`LiveInput::observe`] flags as cut
+/// so it doesn't fail the run.
 struct LiveInput {
     /// `None` once closed: later messages are refused (and get queued).
     stdin: Option<ChildStdin>,
@@ -294,12 +306,44 @@ struct LiveInput {
     /// Whether the turn's own prompt has been echoed: later echoes are the
     /// user's live messages.
     seen_prompt: bool,
+    /// Whether the CLI can push a message in early: `None` until its
+    /// `system/init` line says.
+    send_now: Option<bool>,
+    /// A send-now request went out and its message hasn't been taken in
+    /// yet: an error `result` now is the turn it stopped, not a failure.
+    pushed: bool,
+    /// The CLI answered `delivering`: the message joins the running turn,
+    /// so its echo (not a `result`) settles the push.
+    delivering: bool,
+    /// Send-now requests written, for their `request_id`s.
+    requests: u64,
 }
 
 /// After a `result` with a written message still unechoed, how long stdout
 /// may stay quiet before stdin is closed anyway, so a lost echo can't keep
 /// the process (and the session) alive.
 const UNECHOED_CLOSE: Duration = Duration::from_secs(60);
+
+/// After a `result`, with stdin kept open only for background tasks still
+/// running, how long stdout may stay quiet before stdin is closed anyway, so
+/// a missed task-end line can't keep the session alive until the held-result
+/// grace runs out. A message sent after that is queued, as before.
+const LIVE_IDLE_CLOSE: Duration = Duration::from_secs(30 * 60);
+
+/// The `system/init` capability that says the CLI takes `send_now`.
+const SEND_NOW_CAPABILITY: &str = "interrupt_send_now_v1";
+
+/// Prefix of our send-now control requests' ids, to tell their replies apart.
+const SEND_NOW_REQUEST_PREFIX: &str = "usine-send-now-";
+
+/// What one stdout line meant to the live input.
+#[derive(Default)]
+struct LiveObserved {
+    /// An activity note to show (a picked-up message, a send-now outcome).
+    note: Option<AgentEvent>,
+    /// The line's error `result` is the turn a send-now stopped.
+    cut: bool,
+}
 
 impl LiveInput {
     /// Write the turn's prompt as the first message.
@@ -308,66 +352,152 @@ impl LiveInput {
             stdin: Some(stdin),
             pending: 0,
             seen_prompt: false,
+            send_now: None,
+            pushed: false,
+            delivering: false,
+            requests: 0,
         };
         live.write(prompt).await?;
         Ok(live)
     }
 
-    async fn write(&mut self, text: &str) -> std::io::Result<()> {
+    async fn write_line(&mut self, value: serde_json::Value) -> std::io::Result<()> {
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(std::io::ErrorKind::BrokenPipe.into());
         };
-        let mut line = serde_json::json!({
-            "type": "user",
-            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
-        })
-        .to_string();
+        let mut line = value.to_string();
         line.push('\n');
         stdin.write_all(line.as_bytes()).await?;
-        stdin.flush().await?;
+        stdin.flush().await
+    }
+
+    async fn write(&mut self, text: &str) -> std::io::Result<()> {
+        self.write_line(serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        }))
+        .await?;
         self.pending += 1;
         Ok(())
     }
 
-    /// Write a live message; whether the agent will get it this run.
-    async fn send(&mut self, text: &str) -> bool {
+    /// Write a live message; whether the agent will get it this run, and a
+    /// note to show when `now` was asked but can't be honoured. The send-now
+    /// request follows the message: the CLI only pushes in what it has.
+    async fn send(&mut self, text: &str, now: bool) -> (bool, Option<AgentEvent>) {
         if self.stdin.is_none() {
-            return false;
+            return (false, None);
         }
-        match self.write(text).await {
-            Ok(()) => true,
-            Err(_) => {
-                self.stdin = None;
-                false
+        if self.write(text).await.is_err() {
+            self.stdin = None;
+            return (false, None);
+        }
+        if !now {
+            return (true, None);
+        }
+        let at_next_step = || {
+            Some(AgentEvent::Progress {
+                text: "This claude can't push a message in early; the agent reads it at its next step"
+                    .into(),
+            })
+        };
+        if self.send_now != Some(true) {
+            return (true, at_next_step());
+        }
+        self.requests += 1;
+        let request = serde_json::json!({
+            "type": "control_request",
+            "request_id": format!("{SEND_NOW_REQUEST_PREFIX}{}", self.requests),
+            "request": {"subtype": "interrupt", "send_now": true},
+        });
+        match self.write_line(request).await {
+            Ok(()) => {
+                self.pushed = true;
+                self.delivering = false;
+                (
+                    true,
+                    Some(AgentEvent::Progress {
+                        text: "⚡ asking the agent to take it in now".into(),
+                    }),
+                )
             }
+            // The message itself went in: it is read at the next step.
+            Err(_) => (true, at_next_step()),
         }
     }
 
     /// Track one stdout line: echoes settle written messages, and a turn's
-    /// `result` closes stdin once nothing written is still in flight. Returns
-    /// the activity note for a picked-up live message.
-    fn observe(&mut self, line: &str, events: &[AgentEvent]) -> Option<AgentEvent> {
+    /// `result` closes stdin once nothing written is still in flight and no
+    /// background task (`tasks_running`) still runs.
+    fn observe(&mut self, line: &str, events: &[AgentEvent], tasks_running: bool) -> LiveObserved {
+        if let Some(caps) = init_capabilities(line) {
+            self.send_now = Some(caps.iter().any(|c| c == SEND_NOW_CAPABILITY));
+        }
+        if let Some(outcome) = send_now_reply(line, SEND_NOW_REQUEST_PREFIX) {
+            let text = match outcome.as_str() {
+                "delivering" => {
+                    // Taken into the running turn, which goes on: no turn
+                    // will be cut. If its echo already came, that's settled.
+                    if self.pending == 0 {
+                        self.pushed = false;
+                    } else {
+                        self.delivering = true;
+                    }
+                    "⚡ moving the running step to the background to take your message"
+                }
+                "stopped" => "⚡ turn stopped to take your message",
+                // Already taken in (or nothing waited): nothing to say, and
+                // no turn will be cut.
+                _ => {
+                    self.pushed = false;
+                    self.delivering = false;
+                    return LiveObserved::default();
+                }
+            };
+            return LiveObserved {
+                note: Some(AgentEvent::Progress { text: text.into() }),
+                cut: false,
+            };
+        }
         if let Some(text) = replayed_user_text(line) {
             self.pending = self.pending.saturating_sub(1);
+            if self.delivering && self.pending == 0 {
+                // The pushed message is in the running turn: a later error
+                // `result` is a real failure of that turn.
+                self.pushed = false;
+                self.delivering = false;
+            }
             if !self.seen_prompt {
                 self.seen_prompt = true;
-                return None;
+                return LiveObserved::default();
             }
-            let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-            return Some(AgentEvent::Progress {
-                text: format!(
-                    "↪ picked up: {}",
-                    crate::domain::session::truncate_chars(first, 60)
-                ),
-            });
+            let first = text.lines().map(str::trim).find(|l| !l.is_empty());
+            return LiveObserved {
+                note: first.map(|first| AgentEvent::Progress {
+                    text: format!(
+                        "↪ picked up: {}",
+                        crate::domain::session::truncate_chars(first, 60)
+                    ),
+                }),
+                cut: false,
+            };
         }
-        let result = events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::Done { .. } | AgentEvent::Error { .. }));
-        if result && self.pending == 0 {
+        let error = events.iter().any(|e| matches!(e, AgentEvent::Error { .. }));
+        let done = events.iter().any(|e| matches!(e, AgentEvent::Done { .. }));
+        // The turn a send-now stopped: the message runs next, in this
+        // process, so stdin must stay open for it to be read.
+        // A `delivering` push is settled by the message's echo (the turn
+        // goes on, so a later error is real); a `stopped` one by this result,
+        // whether its echo came before or after.
+        let cut = error && self.pushed;
+        if error || done {
+            self.pushed = false;
+            self.delivering = false;
+        }
+        if (error || done) && !cut && self.pending == 0 && !tasks_running {
             self.close();
         }
-        None
+        LiveObserved { note: None, cut }
     }
 
     fn is_open(&self) -> bool {
@@ -818,6 +948,14 @@ impl TaskTracker {
         }
     }
 
+    /// Whether one of the parent agent's own background tasks still runs (a
+    /// subagent's commands end with it, so they don't count).
+    fn has_running(&self) -> bool {
+        self.tasks
+            .iter()
+            .any(|t| t.parent.is_none() && !t.status.is_terminal())
+    }
+
     /// The tasks the run's end cut short: those still running, and those the
     /// CLI stopped. (Their owners follow in [`Session::apply_task`].)
     fn cut_off(&self) -> Vec<String> {
@@ -942,11 +1080,32 @@ async fn pump(
         if let Some(usage) = limit.observe(line) {
             let _ = evt_tx.unbounded_send(usage);
         }
-        let events = parse_claude_line(line).unwrap_or_default();
+        let mut events = parse_claude_line(line).unwrap_or_default();
+        let was_running = tasks.has_running();
         tasks.observe(&events, turns.is_idle());
-        if let Some(note) = live.as_mut().and_then(|l| l.observe(line, &events)) {
-            *last_sent = Instant::now();
-            let _ = evt_tx.unbounded_send(note);
+        let running = tasks.has_running();
+        if let Some(l) = live.as_mut() {
+            let seen = l.observe(line, &events, running);
+            if let Some(note) = seen.note {
+                *last_sent = Instant::now();
+                let _ = evt_tx.unbounded_send(note);
+            }
+            if seen.cut {
+                // The turn a send-now stopped to take the message: not a
+                // failure (the request's `stopped` reply already said so).
+                // Its cost stays, held with the next result.
+                events.retain(|e| !matches!(e, AgentEvent::Error { .. }));
+            }
+            // The last background task ended while the agent sat between
+            // turns with nothing in flight: let the process end.
+            if was_running
+                && !running
+                && l.is_open()
+                && l.pending == 0
+                && turns.is_idle()
+            {
+                l.close();
+            }
         }
         // A result read while a live message is still unechoed answers the
         // turn before it: the CLI takes the message as a next turn in this
@@ -967,6 +1126,11 @@ async fn pump(
 
     loop {
         let stdin_open = live.as_ref().is_some_and(LiveInput::is_open);
+        let live_close_after = if live.as_ref().is_some_and(|l| l.pending > 0) {
+            UNECHOED_CLOSE
+        } else {
+            LIVE_IDLE_CLOSE
+        };
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(line)) => {
@@ -984,9 +1148,10 @@ async fn pump(
                 }
                 break;
             },
-            _ = sleep_until(last_line + UNECHOED_CLOSE), if stdin_open && turns.is_holding() => {
-                // A written message's echo never came: stop waiting on it so
-                // the process can end.
+            _ = sleep_until(last_line + live_close_after), if stdin_open && turns.is_holding() => {
+                // A written message's echo never came, or the background
+                // task stdin stayed open for went quiet: stop waiting so the
+                // process can end.
                 if let Some(l) = live.as_mut() {
                     l.close();
                 }
@@ -1000,12 +1165,16 @@ async fn pump(
                     cancelled = true;
                     break;
                 }
-                Some(RunControl::Message { text, accepted }) => {
-                    let ok = match live.as_mut() {
-                        Some(l) => l.send(&text).await,
-                        None => false,
+                Some(RunControl::Message { text, now, accepted }) => {
+                    let (ok, note) = match live.as_mut() {
+                        Some(l) => l.send(&text, now).await,
+                        None => (false, None),
                     };
                     let _ = accepted.send(ok);
+                    if let Some(note) = note {
+                        last_sent = Instant::now();
+                        let _ = evt_tx.unbounded_send(note);
+                    }
                 }
                 Some(RunControl::Answer { .. }) => { /* no question to answer mid-flight */ }
                 None => ctl_open = false,
@@ -2091,13 +2260,173 @@ mod tests {
     }
 
     async fn message(ctl: &mpsc::UnboundedSender<RunControl>, text: &str) -> bool {
+        send_message(ctl, text, false).await
+    }
+
+    async fn send_message(ctl: &mpsc::UnboundedSender<RunControl>, text: &str, now: bool) -> bool {
         let (tx, rx) = futures::channel::oneshot::channel();
         ctl.unbounded_send(RunControl::Message {
             text: text.into(),
+            now,
             accepted: tx,
         })
         .unwrap();
         rx.await.unwrap_or(false)
+    }
+
+    const INIT_SEND_NOW: &str = r#"{"type":"system","subtype":"init","session_id":"s1","capabilities":["interrupt_send_now_v1"]}"#;
+    const INIT_PLAIN: &str = r#"{"type":"system","subtype":"init","session_id":"s1"}"#;
+    const REPLY_DELIVERING: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"usine-send-now-1","response":{"send_now":"delivering"}}}"#;
+    const REPLY_STOPPED: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"usine-send-now-1","response":{"send_now":"stopped"}}}"#;
+    const ERROR_RESULT: &str = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"aborted","total_cost_usd":0.05}"#;
+    const TASK_START: &str = r#"{"type":"system","subtype":"task_started","task_id":"t1","description":"bg","is_backgrounded":true,"task_type":"local_agent"}"#;
+    const TASK_END: &str = r#"{"type":"system","subtype":"task_notification","task_id":"t1","status":"completed","summary":"bg"}"#;
+    const INTERIM: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"waiting on the subagent","total_cost_usd":0.05}"#;
+
+    fn notes(events: &[AgentEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Progress { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // A CLI that advertises send-now gets the interrupt request right after
+    // the message (the fake checks the second line), and its `delivering`
+    // reply is shown.
+    #[tokio::test]
+    async fn send_now_writes_the_interrupt_request_after_the_message() {
+        let script = format!(
+            "echo '{INIT_SEND_NOW}'; read p; echo '{REPLAY_PROMPT}'; read m; read c; \
+             case \"$c\" in *'\"subtype\":\"interrupt\"'*'\"send_now\":true'*|*'\"send_now\":true'*'\"subtype\":\"interrupt\"'*) \
+               echo '{REPLY_DELIVERING}'; echo '{REPLAY_STEER}'; echo '{RESULT}';; \
+               *) echo '{ERROR_RESULT}';; esac; cat >/dev/null"
+        );
+        let (task, ctl, events) = live_script(&script).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(send_message(&ctl, "also this", true).await);
+        timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+        let events: Vec<AgentEvent> = events.collect().await;
+        assert!(final_done(&events), "{:?}", kinds(&events));
+        let notes = notes(&events);
+        assert!(
+            notes.iter().any(|n| n.starts_with("⚡ moving the running step")),
+            "{notes:?}"
+        );
+        assert!(notes.contains(&"↪ picked up: also this"), "{notes:?}");
+    }
+
+    // Without the capability no request is written (anything after the
+    // message would fail the fake's run), and the user is told the message
+    // waits for the next step.
+    #[tokio::test]
+    async fn send_now_falls_back_to_the_next_step_without_the_capability() {
+        let script = format!(
+            "echo '{INIT_PLAIN}'; read p; echo '{REPLAY_PROMPT}'; read m; echo '{REPLAY_STEER}'; \
+             echo '{RESULT}'; rest=$(cat); [ -n \"$rest\" ] && echo '{ERROR_RESULT}'; exit 0"
+        );
+        let (task, ctl, events) = live_script(&script).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(send_message(&ctl, "also this", true).await);
+        timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+        let events: Vec<AgentEvent> = events.collect().await;
+        assert!(final_done(&events), "{:?}", kinds(&events));
+        assert!(
+            notes(&events).iter().any(|n| n.contains("can't push a message in early")),
+            "{:?}",
+            notes(&events)
+        );
+    }
+
+    // When send-now stops the turn, that turn's error result isn't the run
+    // failing, nor the end of the turn's input: stdin stays open (a second
+    // message still goes live) and the message's own answer ends the run.
+    #[tokio::test]
+    async fn a_turn_stopped_by_send_now_does_not_fail_the_run() {
+        let script = format!(
+            "echo '{INIT_SEND_NOW}'; read p; echo '{REPLAY_PROMPT}'; read m; read c; \
+             echo '{REPLY_STOPPED}'; echo '{REPLAY_STEER}'; echo '{ERROR_RESULT}'; \
+             read m2; echo '{REPLAY_STEER}'; echo '{RESULT}'; cat >/dev/null"
+        );
+        let (task, ctl, events) = live_script(&script).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(send_message(&ctl, "also this", true).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(message(&ctl, "and this").await, "stdin closed at the stopped turn");
+        timeout(Duration::from_secs(10), task)
+            .await
+            .expect("stdin should close at the message's result")
+            .unwrap();
+        let events: Vec<AgentEvent> = events.collect().await;
+        assert!(final_done(&events), "{:?}", kinds(&events));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+        assert!(notes(&events).contains(&"⚡ turn stopped to take your message"));
+    }
+
+    // A `delivering` push is settled once its message is echoed: the turn
+    // went on, so its later error result is a real failure — reported, and
+    // stdin closes so the process ends instead of waiting for input.
+    #[tokio::test]
+    async fn an_error_after_a_delivered_send_now_still_fails_the_run() {
+        let script = format!(
+            "echo '{INIT_SEND_NOW}'; read p; echo '{REPLAY_PROMPT}'; read m; read c; \
+             echo '{REPLY_DELIVERING}'; echo '{REPLAY_STEER}'; echo '{ERROR_RESULT}'; cat >/dev/null"
+        );
+        let (task, ctl, events) = live_script(&script).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(send_message(&ctl, "also this", true).await);
+        timeout(Duration::from_secs(10), task)
+            .await
+            .expect("stdin should close at the failed turn's result")
+            .unwrap();
+        let events: Vec<AgentEvent> = events.collect().await;
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+            "{:?}",
+            kinds(&events)
+        );
+    }
+
+    // A result with a background task still running leaves stdin open, so a
+    // message still goes live; it closes once the task and the turn are done.
+    #[tokio::test]
+    async fn stdin_stays_open_while_a_background_task_runs() {
+        let script = format!(
+            "read p; echo '{REPLAY_PROMPT}'; echo '{TASK_START}'; echo '{INTERIM}'; \
+             read m; echo '{REPLAY_STEER}'; echo '{TASK_END}'; echo '{RESULT}'; cat >/dev/null"
+        );
+        let (task, ctl, events) = live_script(&script).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(message(&ctl, "also this").await);
+        timeout(Duration::from_secs(10), task)
+            .await
+            .expect("stdin should close once the task and the turn ended")
+            .unwrap();
+        let events: Vec<AgentEvent> = events.collect().await;
+        assert!(
+            matches!(events.last(), Some(AgentEvent::Done { result, .. }) if result.ends_with("final answer")),
+            "{:?}",
+            kinds(&events)
+        );
+    }
+
+    // The task ending while the agent sits idle after its result closes
+    // stdin on its own, so the process can exit.
+    #[tokio::test]
+    async fn stdin_closes_when_the_last_background_task_ends() {
+        let script = format!(
+            "read p; echo '{REPLAY_PROMPT}'; echo '{TASK_START}'; echo '{RESULT}'; \
+             sleep 0.3; echo '{TASK_END}'; cat >/dev/null"
+        );
+        let (task, _ctl, events) = live_script(&script).await;
+        timeout(Duration::from_secs(10), task)
+            .await
+            .expect("stdin should close when the task ends")
+            .unwrap();
+        let events: Vec<AgentEvent> = events.collect().await;
+        assert!(final_done(&events), "{:?}", kinds(&events));
     }
 
     // A live message is written while stdin is open, its echo is noted, and

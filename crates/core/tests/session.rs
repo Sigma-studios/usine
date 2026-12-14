@@ -241,6 +241,7 @@ async fn a_session_runs_its_first_turn_to_an_unread_finish() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "and the desktop".into(),
+        now: false,
     });
     wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
     let s = wait_status(&mut rx, id, finished).await;
@@ -294,6 +295,7 @@ async fn a_follow_up_resumes_the_stored_conversation() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "second".into(),
+        now: false,
     });
     wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
     let s = wait_status(&mut rx, id, finished).await;
@@ -337,6 +339,7 @@ async fn messaging_an_archived_session_resumes_and_unarchives_it() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "second".into(),
+        now: false,
     });
     let running = wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
     assert!(!running.archived);
@@ -365,6 +368,7 @@ async fn clearing_wipes_and_starts_fresh() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "look".into(),
+        now: false,
     });
     wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
     let before = wait_status(&mut rx, id, finished).await;
@@ -395,6 +399,7 @@ async fn clearing_wipes_and_starts_fresh() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "fresh".into(),
+        now: false,
     });
     wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
     let s = wait_status(&mut rx, id, finished).await;
@@ -456,6 +461,7 @@ async fn clearing_a_question_drops_it() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "new topic".into(),
+        now: false,
     });
     wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
     let s = wait_status(&mut rx, id, finished).await;
@@ -482,6 +488,7 @@ async fn a_question_parks_the_session_until_answered() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "ignore that".into(),
+        now: false,
     });
     wait_for(&mut rx, |e| match &e.kind {
         ExecutorEventKind::Toast { message, .. } if message.contains("waiting for an answer") => {
@@ -565,6 +572,7 @@ async fn the_turn_after_a_stop_tells_the_agent_it_was_interrupted() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "what were you doing?".into(),
+        now: false,
     });
     wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
     wait_status(&mut rx, id, finished).await;
@@ -581,6 +589,7 @@ async fn the_turn_after_a_stop_tells_the_agent_it_was_interrupted() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "thanks".into(),
+        now: false,
     });
     wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
     wait_status(&mut rx, id, finished).await;
@@ -614,6 +623,7 @@ async fn retrying_the_turn_after_a_stop_keeps_the_interrupt_note() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "what were you doing?".into(),
+        now: false,
     });
     wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Failed { .. })).await;
 
@@ -681,6 +691,7 @@ async fn attachments_ride_exactly_one_turn() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "look at these".into(),
+        now: false,
     });
     wait_for(&mut rx, |e| match &e.kind {
         ExecutorEventKind::AttachmentsChanged { paths } if e.card_id == id && paths.is_empty() => {
@@ -707,6 +718,7 @@ async fn attachments_ride_exactly_one_turn() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "and now?".into(),
+        now: false,
     });
     wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
     wait_status(&mut rx, id, finished).await;
@@ -775,6 +787,7 @@ async fn a_failed_resume_falls_back_to_a_fresh_run_with_history() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "what was the number?".into(),
+        now: false,
     });
     wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
     wait_status(&mut rx, id, finished).await;
@@ -887,6 +900,7 @@ fn send(handle: &ExecutorHandle, id: Uuid, text: &str) {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: text.into(),
+        now: false,
     });
 }
 
@@ -1008,6 +1022,54 @@ async fn a_message_sent_to_a_running_claude_session_steers_it_live() {
         s.status_note.is_some(),
         "the last note stays until the next turn"
     );
+}
+
+// Wrap up is a live message: the transcript shows the short label, the
+// running agent gets the full instruction, and the same run handles it.
+#[tokio::test]
+async fn wrapping_up_a_running_session_tells_the_agent_to_stop_after_its_step() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let spy = SpyFactory::default();
+    let (handle, mut rx) = spawn(&store, &spy);
+    let id = Uuid::new_v4();
+    create(&handle, id, folder.path(), "[slow] start");
+    wait_session(&mut rx, id, |s| s.status_note.is_some()).await;
+
+    // A second click (the lane runs it after the first) adds nothing.
+    handle.send(ExecutorCommand::WrapUpSession { session_id: id });
+    handle.send(ExecutorCommand::WrapUpSession { session_id: id });
+    let s = wait_session(&mut rx, id, |s| user_texts(s).len() == 2).await;
+    assert_eq!(user_texts(&s)[1], "Wrap up after this step");
+    assert!(s.is_running());
+    assert!(s.is_wrapping_up());
+
+    let s = wait_status(&mut rx, id, finished).await;
+    assert_eq!(user_texts(&s).len(), 2, "the repeat wasn't sent: {:?}", user_texts(&s));
+    assert!(!s.is_wrapping_up());
+    assert_eq!(spy.count(), 1, "the running turn handled it");
+    let agent = s.last_turn_of(SessionTurnKind::Agent).unwrap();
+    assert!(agent.text.contains("Stop here."), "{}", agent.text);
+}
+
+// Nothing runs, so there is nothing to wrap up: the user is told so.
+#[tokio::test]
+async fn wrapping_up_an_idle_session_is_refused() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let spy = SpyFactory::default();
+    let (handle, mut rx) = spawn(&store, &spy);
+    let id = Uuid::new_v4();
+    create(&handle, id, folder.path(), "quick");
+    wait_status(&mut rx, id, finished).await;
+
+    handle.send(ExecutorCommand::WrapUpSession { session_id: id });
+    wait_for(&mut rx, |e| match &e.kind {
+        ExecutorEventKind::Toast { message, .. } if message.contains("isn't running") => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(user_texts(&store.get_session(id).unwrap()), ["quick"]);
 }
 
 // A Stop keeps the queue; the next Send carries it first.
@@ -1190,6 +1252,7 @@ async fn a_stuck_cut_off_loop_pauses_after_one_resume_until_the_user_writes() {
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
         text: "try again".into(),
+        now: false,
     });
     let s = wait_status(&mut rx, id, finished).await;
     assert_eq!(spy.count(), 4);

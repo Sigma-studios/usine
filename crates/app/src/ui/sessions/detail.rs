@@ -278,6 +278,7 @@ pub(crate) fn SessionDetail() -> Element {
                             not_started: session.is_not_started(),
                             steerable: running && session.provider == Provider::Claude,
                             has_queue: !session.queued.is_empty(),
+                            wrapping_up: session.is_wrapping_up(),
                         }
                     }
                 }
@@ -689,8 +690,10 @@ pub(crate) fn drop_files(state: AppState, id: Uuid, e: &DragEvent) {
 
 /// The message box: text (draft-backed), pasted/picked/dropped files staged
 /// as chips, ⌘↩ to send. While a turn runs it stays open: a text-only message
-/// to a Claude run goes to the agent live ("Send now"); anything else is
-/// queued for when the turn ends.
+/// to a Claude run goes to the agent live — "Send" at its next step, "Send
+/// now" (⌘⇧↩) at once, moving what it waits on to the background — and
+/// anything else is queued for when the turn ends. A running Claude turn also
+/// gets "Wrap up", the soft stop read at the agent's next step, beside Stop.
 #[component]
 fn Composer(
     session_id: Uuid,
@@ -701,6 +704,9 @@ fn Composer(
     not_started: bool,
     steerable: bool,
     has_queue: bool,
+    /// Wrap up was already asked this turn (nothing sent since).
+    #[props(default)]
+    wrapping_up: bool,
 ) -> Element {
     let state = use_context::<AppState>();
     let mut text = drafts::use_draft(session_id, "session-message", String::new);
@@ -722,7 +728,7 @@ fn Composer(
         )
     } else if live {
         (
-            "Send now",
+            "Send",
             "The agent reads it at its next step",
             "Message the agent — it reads this at its next step",
         )
@@ -740,6 +746,16 @@ fn Composer(
         )
     };
     let hint = crate::ui::shortcuts::submit_hint();
+    let now_hint = crate::ui::shortcuts::submit_now_hint();
+    let mut submit = move |now: bool| {
+        if !can_send {
+            return;
+        }
+        let t = text.read().trim().to_string();
+        state.send_session_message(session_id, t, now);
+        drafts::clear(session_id, "session-message", text, String::new());
+        generation += 1;
+    };
     let field_class = if dragging() {
         "field attach-field drop-active"
     } else {
@@ -779,6 +795,21 @@ fn Composer(
                     span { class: "hint", "Files can't reach a running agent — this will be queued." }
                 }
                 div { class: "spacer" }
+                // The soft stop: the agent finishes the step it's on, sums up
+                // and ends its turn. Only a live (Claude) run can be told.
+                if steerable {
+                    button {
+                        class: "btn",
+                        title: if wrapping_up {
+                            "The agent was asked to wrap up — Stop ends it now"
+                        } else {
+                            "Let the agent finish its current step, sum up and stop"
+                        },
+                        disabled: wrapping_up,
+                        onclick: move |_| state.wrap_up_session(session_id),
+                        if wrapping_up { "Wrapping up…" } else { "Wrap up" }
+                    }
+                }
                 // Like the CLI's interrupt: stops the turn at once, no confirm.
                 // The draft stays for the next message.
                 if running {
@@ -790,20 +821,22 @@ fn Composer(
                         "Stop"
                     }
                 }
+                if live {
+                    button {
+                        class: "btn",
+                        "data-submit-now": "1",
+                        title: "Pushes what the agent is waiting on (a long command, a subagent) to the background so it reads this right away. Nothing is killed. ({now_hint})",
+                        disabled: !can_send,
+                        onclick: move |_| submit(true),
+                        "⚡ Send now"
+                    }
+                }
                 button {
                     class: "btn primary",
                     "data-submit": "1",
                     title: if tip.is_empty() { format!("Send ({hint})") } else { format!("{tip} ({hint})") },
                     disabled: !can_send,
-                    onclick: move |_| {
-                        if !can_send {
-                            return;
-                        }
-                        let t = text.read().trim().to_string();
-                        state.send_session_message(session_id, t);
-                        drafts::clear(session_id, "session-message", text, String::new());
-                        generation += 1;
-                    },
+                    onclick: move |_| submit(false),
                     "{label}"
                 }
             }

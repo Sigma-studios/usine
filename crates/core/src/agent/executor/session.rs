@@ -61,6 +61,14 @@ pub(crate) const ATTACHMENTS_ONLY_PROMPT: &str = "See the attached files.";
 const QUEUED_HEADER: &str =
     "The user sent these messages while you were working — handle them in order:";
 
+/// What "Wrap up" tells the running agent: the soft stop, read at its next
+/// step (see [`Executor::wrap_up_session`]).
+pub(crate) const WRAP_UP_PROMPT: &str = "Stop here. Finish only the step you're on, start nothing new \
+(no new tool calls, no subagents), stop any background tasks you started that are still running, \
+then end your turn with a short summary: what's done, what's left, anything half-finished.";
+
+use crate::domain::session::WRAP_UP_SHOWN;
+
 /// How long a live message waits for the run to say whether it took it.
 const LIVE_ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -161,8 +169,14 @@ impl Executor {
     /// Send a message. While a turn runs it goes to the agent live when the
     /// run can take it (Claude, text only), else it is queued for the next
     /// turn. An idle session starts a turn with it, carrying any queued
-    /// messages first.
-    pub(super) async fn send_session_message(&self, id: Uuid, text: String) -> Result<()> {
+    /// messages first. `now` asks a running Claude turn to take it at once
+    /// rather than at the agent's next step; it means nothing otherwise.
+    pub(super) async fn send_session_message(
+        &self,
+        id: Uuid,
+        text: String,
+        now: bool,
+    ) -> Result<()> {
         let probe = self.store.get_session(id)?;
         if probe.is_not_started() {
             return self.start_pending_session(id, text).await;
@@ -174,7 +188,8 @@ impl Executor {
             if blank && attachments.is_empty() {
                 return Err(CoreError::other("write a message or attach a file"));
             }
-            if attachments.is_empty() && self.steer_session(id, text.trim()).await {
+            let text = text.trim();
+            if attachments.is_empty() && self.steer_session(id, text, text, now).await {
                 return Ok(());
             }
             let turn = SessionTurn::new(SessionTurnKind::User, text.trim())
@@ -282,15 +297,38 @@ impl Executor {
         self.launch_session_turn(&session, input, None).await
     }
 
+    /// Ask the running agent to wrap up: finish the step it is on, start
+    /// nothing new, sum up and end its turn. It reads this at its next step,
+    /// like any live message. Stop stays the hard stop.
+    pub(super) async fn wrap_up_session(&self, id: Uuid) -> Result<()> {
+        let session = self.store.get_session(id)?;
+        if !session.is_running() {
+            return Err(CoreError::other("this session isn't running"));
+        }
+        // Already told, and nothing sent since: a repeat click adds nothing.
+        if session.is_wrapping_up() {
+            return Ok(());
+        }
+        if self.steer_session(id, WRAP_UP_PROMPT, WRAP_UP_SHOWN, false).await {
+            Ok(())
+        } else {
+            Err(CoreError::other(
+                "the agent can't take a message right now — use Stop",
+            ))
+        }
+    }
+
     /// Hand `text` to the running turn's agent. Whether it took it — it then
-    /// joins the conversation at once.
-    async fn steer_session(&self, id: Uuid, text: &str) -> bool {
+    /// joins the conversation at once, recorded as `shown`. `now`: push it in
+    /// at once (see [`RunControl::Message`]).
+    async fn steer_session(&self, id: Uuid, text: &str, shown: &str, now: bool) -> bool {
         let Some(control) = lock(&self.session_runs).get(&id).map(|(_, c)| c.clone()) else {
             return false;
         };
         let (tx, rx) = futures::channel::oneshot::channel();
         let sent = control.unbounded_send(RunControl::Message {
             text: text.to_string(),
+            now,
             accepted: tx,
         });
         if sent.is_err() {
@@ -307,17 +345,13 @@ impl Executor {
         // The agent has it whatever happens next, so record it even if the
         // turn ended meanwhile.
         if let Ok(session) = self.store.mutate_session(id, |s| {
-            s.push_turn(SessionTurn::new(SessionTurnKind::User, text));
+            s.push_turn(SessionTurn::new(SessionTurnKind::User, shown));
             Ok(())
         }) {
             self.emit_session(session);
         }
-        transcript(
-            &self.store,
-            &self.evt_tx,
-            id,
-            "↪ sent to the running agent".into(),
-        );
+        // Whether `now` could be honoured is the run's to say (its own note).
+        transcript(&self.store, &self.evt_tx, id, "↪ sent to the running agent".into());
         true
     }
 

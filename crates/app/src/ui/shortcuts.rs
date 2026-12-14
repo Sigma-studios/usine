@@ -7,6 +7,9 @@
 //!    form. A form opts in with two plain attributes: `data-submit-scope` on
 //!    the dialog / section, and `data-submit` on the button to press. See
 //!    [`submit_hint`] for the label to show in that button's tooltip.
+//!  - ⌘⇧↩ (Ctrl+Shift+↩ off macOS) presses the scope's `data-submit-now`
+//!    button instead, where there is one (a session's "Send now"). See
+//!    [`submit_now_hint`].
 //!
 //! Modelled on `search.rs`'s document-level listener rather than an element
 //! `onkeydown`, because focus is usually on `<body>` (or on a card the user
@@ -24,6 +27,16 @@ pub(crate) fn submit_hint() -> &'static str {
         "⌘↩"
     } else {
         "Ctrl+↩"
+    }
+}
+
+/// The "send now" shortcut as shown to the user, for `data-submit-now`
+/// tooltips.
+pub(crate) fn submit_now_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘⇧↩"
+    } else {
+        "Ctrl+Shift+↩"
     }
 }
 
@@ -46,14 +59,14 @@ fn submit_listener_js() -> String {
         "if (window.__usineSubmitKeydown)\
            document.removeEventListener('keydown', window.__usineSubmitKeydown);\
          window.__usineSubmitKeydown = function(e){{\
-           if (e.key !== 'Enter' || !({modifier}) || e.shiftKey || e.altKey) return;\
+           if (e.key !== 'Enter' || !({modifier}) || e.altKey) return;\
            if (e.isComposing || e.repeat) return;\
            var a = document.activeElement;\
            var scope = a && a.closest ? a.closest('[data-submit-scope]') : null;\
            if (!scope) return;\
            var overlay = document.querySelector('.modal-overlay');\
            if (overlay && !overlay.contains(scope)) return;\
-           var btn = scope.querySelector('[data-submit]');\
+           var btn = scope.querySelector(e.shiftKey ? '[data-submit-now]' : '[data-submit]');\
            if (!btn || btn.disabled) return;\
            e.preventDefault();\
            if (a !== scope && a.blur) a.blur();\
