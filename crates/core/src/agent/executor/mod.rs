@@ -1096,6 +1096,9 @@ impl Executor {
                 blocked,
                 note,
             } => self.set_session_blocked(session_id, blocked, note),
+            ExecutorCommand::SetSessionAccess { session_id, access } => {
+                self.set_session_access(session_id, access)
+            }
             ExecutorCommand::MarkSessionRead { session_id } => self.mark_session_read(session_id),
             ExecutorCommand::DeleteSession { session_id } => self.delete_session(session_id),
             ExecutorCommand::DetachImage { card_id, path } => {

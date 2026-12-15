@@ -56,6 +56,21 @@ pub(crate) fn SessionDetail() -> Element {
     let cost = session.cost;
     let running = session.is_running();
     let failed = matches!(session.status, SessionStatus::Failed { .. });
+    // The access badge switches it; a running turn keeps the one it started
+    // with.
+    let other_access = match access {
+        SessionAccess::ReadOnly => SessionAccess::FullAccess,
+        SessionAccess::FullAccess => SessionAccess::ReadOnly,
+    };
+    let access_title = format!(
+        "{}. Click to switch to {}{}",
+        match access {
+            SessionAccess::ReadOnly => "The agent can only read this folder",
+            SessionAccess::FullAccess => "The agent can edit files and run commands without asking",
+        },
+        other_access.label(),
+        if running { " (applies from the next turn)" } else { "" },
+    );
     let archived = session.archived;
     let blocked = session.blocked;
     let blocked_note = session.blocked_note.clone();
@@ -147,9 +162,10 @@ pub(crate) fn SessionDetail() -> Element {
                     }
                     span { class: "badge provider {provider_class}", "{provider}" }
                     span { class: "badge", "{model} · {effort}" }
-                    span {
-                        class: if access == SessionAccess::ReadOnly { "badge" } else { "badge warn" },
-                        title: if access == SessionAccess::ReadOnly { "The agent can only read this folder" } else { "The agent can edit files and run commands without asking" },
+                    button {
+                        class: if access == SessionAccess::ReadOnly { "badge badge-toggle" } else { "badge warn badge-toggle" },
+                        title: "{access_title}",
+                        onclick: move |_| state.send(ExecutorCommand::SetSessionAccess { session_id: id, access: other_access }),
                         "{access.label()}"
                     }
                     span { class: "{status_class}", "{status}" }

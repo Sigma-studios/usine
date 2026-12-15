@@ -108,6 +108,14 @@ async fn next_scan(
     .await
 }
 
+/// Consume the scan the background review poll runs at launch (its first tick
+/// fires immediately). Left unconsumed, it races the test's own first scan
+/// and leaves an extra listing in the stream, so a later `next_scan` would
+/// read the stale one instead of the scan it triggered.
+async fn settle_launch_scan(rx: &mut UnboundedReceiver<ExecutorEvent>, project_id: uuid::Uuid) {
+    next_scan(rx, project_id).await;
+}
+
 #[tokio::test]
 async fn scan_records_when_each_pr_first_became_ready_and_never_moves_it() {
     let store = Store::open_in_memory().unwrap();
@@ -125,6 +133,7 @@ async fn scan_records_when_each_pr_first_became_ready_and_never_moves_it() {
         forge: Arc::new(SimForge),
         git: Arc::new(SimGit),
     });
+    settle_launch_scan(&mut rx, project_id).await;
 
     // New tasks take the forge's ready time (the sim's staggered creation
     // dates), not the moment usine saw them.
@@ -278,6 +287,7 @@ async fn a_failed_ready_lookup_stores_nothing_and_the_next_scan_retries() {
         forge: forge.clone(),
         git: Arc::new(SimGit),
     });
+    settle_launch_scan(&mut rx, project_id).await;
 
     // The lookup fails: no creation-date stand-in is stored for good.
     handle.send(ExecutorCommand::ScanReviews { project_id });

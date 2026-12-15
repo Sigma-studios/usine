@@ -7,7 +7,8 @@
 //! `ExitPlanMode`, so the pump tracks the last *agent message* and reports it
 //! as the run result; the executor's plan-phase fallback then uses that text
 //! as the plan. A `resume_session` re-enters the thread via `codex exec
-//! resume`, which inherits the original run's model, effort, and sandbox.
+//! resume`, which inherits the original run's model, effort, and sandbox
+//! (sessions re-pin their sandbox, since their access can change).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -77,6 +78,22 @@ pub fn build_args(cfg: &RunConfig) -> Vec<String> {
         // outside one unless told otherwise.
         if cfg.mode.is_session() {
             args.push("--skip-git-repo-check".into());
+        }
+        // A session's access can be switched between turns, but `exec resume`
+        // has no `--sandbox` and would keep the recorded one: re-pin it through
+        // config overrides (`-c` is honoured on resume, as the effort shows).
+        match cfg.mode {
+            RunMode::SessionReadOnly => {
+                args.push("-c".into());
+                args.push("sandbox_mode=\"read-only\"".into());
+            }
+            RunMode::SessionFull => {
+                args.push("-c".into());
+                args.push("sandbox_mode=\"workspace-write\"".into());
+                args.push("-c".into());
+                args.push("sandbox_workspace_write.network_access=true".into());
+            }
+            _ => {}
         }
         args.extend(image_args);
         args.push("--".into());
@@ -356,6 +373,37 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-i", "/a/shot.png"]));
         assert!(args.contains(&"--skip-git-repo-check".to_string()));
         assert_eq!(&args[args.len() - 2..], ["--", "thread-1"]);
+    }
+
+    #[test]
+    fn session_resume_repins_the_current_sandbox() {
+        let mut ro = cfg(RunMode::SessionReadOnly, Effort::Medium);
+        ro.resume_session = Some("t".into());
+        let args = build_args(&ro);
+        assert!(args.windows(2).any(|w| w == ["-c", "sandbox_mode=\"read-only\""]));
+        assert!(!args.iter().any(|a| a.contains("network_access")));
+        assert!(!args.iter().any(|a| a == "--sandbox"));
+
+        let mut full = cfg(RunMode::SessionFull, Effort::Medium);
+        full.resume_session = Some("t".into());
+        let args = build_args(&full);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "sandbox_mode=\"workspace-write\""]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "sandbox_workspace_write.network_access=true"]));
+        assert_eq!(&args[args.len() - 2..], ["--", "t"]);
+
+        // Card runs keep the recorded sandbox.
+        for mode in [RunMode::Plan, RunMode::Implement] {
+            let mut c = cfg(mode, Effort::Medium);
+            c.resume_session = Some("t".into());
+            let args = build_args(&c);
+            assert!(!args
+                .iter()
+                .any(|a| a.starts_with("sandbox_mode") || a.contains("network_access")));
+        }
     }
 
     #[test]

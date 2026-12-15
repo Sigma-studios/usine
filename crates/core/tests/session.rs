@@ -1519,3 +1519,169 @@ async fn a_message_while_background_agents_work_gets_its_own_reply() {
     assert!(agent_texts(&s)[1].contains("also check the docs"));
     assert_eq!(spy.count(), 1, "the running turn handled it");
 }
+
+const READ_ONLY_NOTE: &str = "switched this session to READ-ONLY";
+const FULL_NOTE: &str = "switched this session to full access";
+
+/// Set `id`'s access and wait for the session update carrying it.
+async fn set_access(
+    handle: &ExecutorHandle,
+    rx: &mut UnboundedReceiver<ExecutorEvent>,
+    id: Uuid,
+    access: SessionAccess,
+) -> Session {
+    handle.send(ExecutorCommand::SetSessionAccess {
+        session_id: id,
+        access,
+    });
+    wait_for(rx, |e| match &e.kind {
+        ExecutorEventKind::SessionUpdated(s) if s.id == id && s.access == access => {
+            Some((**s).clone())
+        }
+        _ => None,
+    })
+    .await
+}
+
+fn access_lines(store: &Store, id: Uuid) -> usize {
+    store
+        .load_transcript(id)
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("access →"))
+        .count()
+}
+
+#[tokio::test]
+async fn switching_access_applies_from_the_next_resumed_turn() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let spy = SpyFactory::default();
+    let (handle, mut rx) = spawn(&store, &spy);
+    let id = Uuid::new_v4();
+    create(&handle, id, folder.path(), "look around");
+    wait_status(&mut rx, id, finished).await;
+    assert_eq!(spy.last().mode, RunMode::SessionFull);
+
+    let s = set_access(&handle, &mut rx, id, SessionAccess::ReadOnly).await;
+    assert!(s.needs_attention(), "switching doesn't start a turn");
+    assert_eq!(access_lines(&store, id), 1);
+
+    handle.send(ExecutorCommand::SendSessionMessage {
+        session_id: id,
+        text: "what's in here?".into(),
+        now: false,
+    });
+    wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
+    wait_status(&mut rx, id, finished).await;
+    let cfg = spy.last();
+    assert_eq!(cfg.mode, RunMode::SessionReadOnly);
+    assert!(cfg.resume_session.is_some(), "the conversation resumes");
+    assert!(
+        cfg.prompt.starts_with("(Note from Usine") && cfg.prompt.contains(READ_ONLY_NOTE),
+        "the resumed agent hears about the switch: {}",
+        cfg.prompt
+    );
+    assert!(cfg.prompt.ends_with("what's in here?"));
+    // The note isn't part of the user's message.
+    let s = store.get_session(id).unwrap();
+    assert_eq!(
+        s.last_turn_of(SessionTurnKind::User).unwrap().text,
+        "what's in here?"
+    );
+    assert_eq!(s.ran_access, Some(SessionAccess::ReadOnly));
+
+    // Told once: the next turn carries no note.
+    handle.send(ExecutorCommand::SendSessionMessage {
+        session_id: id,
+        text: "and then?".into(),
+        now: false,
+    });
+    wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
+    wait_status(&mut rx, id, finished).await;
+    let cfg = spy.last();
+    assert_eq!(cfg.mode, RunMode::SessionReadOnly);
+    assert!(!cfg.prompt.contains("Note from Usine"), "{}", cfg.prompt);
+
+    // Setting the access it already has is a no-op: no transcript line.
+    handle.send(ExecutorCommand::SetSessionAccess {
+        session_id: id,
+        access: SessionAccess::ReadOnly,
+    });
+    // A later command on the same session is handled after it.
+    set_access(&handle, &mut rx, id, SessionAccess::FullAccess).await;
+    assert_eq!(access_lines(&store, id), 2, "only the real switches log");
+}
+
+#[tokio::test]
+async fn switching_access_mid_turn_leaves_the_running_turn_alone() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let spy = SpyFactory::default();
+    spy.hang_next.store(true, Ordering::SeqCst);
+    let (handle, mut rx) = spawn(&store, &spy);
+    let id = Uuid::new_v4();
+    create(&handle, id, folder.path(), "long job");
+    wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
+    wait_for(&mut rx, |e| match &e.kind {
+        ExecutorEventKind::CardBusy { busy: false } if e.card_id == id => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(spy.count(), 1);
+
+    let s = set_access(&handle, &mut rx, id, SessionAccess::ReadOnly).await;
+    assert!(s.is_running(), "the running turn goes on");
+    assert_eq!(spy.count(), 1, "no relaunch");
+    assert_eq!(spy.last().mode, RunMode::SessionFull);
+    assert!(store
+        .load_transcript(id)
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("access → Read-only (from the next turn)")));
+
+    handle.send(ExecutorCommand::CancelSession { session_id: id });
+    wait_status(&mut rx, id, finished).await;
+    handle.send(ExecutorCommand::SendSessionMessage {
+        session_id: id,
+        text: "now just look".into(),
+        now: false,
+    });
+    wait_status(&mut rx, id, |s| matches!(s, SessionStatus::Running)).await;
+    wait_status(&mut rx, id, finished).await;
+    let cfg = spy.last();
+    assert_eq!(cfg.mode, RunMode::SessionReadOnly);
+    assert!(cfg.prompt.contains(READ_ONLY_NOTE), "{}", cfg.prompt);
+    assert!(!cfg.prompt.contains(FULL_NOTE));
+}
+
+// A message sent after a mid-turn switch isn't steered into the live agent,
+// which still runs under the old access: it waits for the next turn, which
+// launches with the new one.
+#[tokio::test]
+async fn a_message_after_a_mid_turn_switch_waits_for_the_next_turn() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let spy = SpyFactory::default();
+    let (handle, mut rx) = spawn(&store, &spy);
+    let id = Uuid::new_v4();
+    create(&handle, id, folder.path(), "[slow] start");
+    wait_session(&mut rx, id, |s| s.status_note.is_some()).await;
+
+    set_access(&handle, &mut rx, id, SessionAccess::ReadOnly).await;
+    send(&handle, id, "just look");
+    let s = wait_session(&mut rx, id, |s| !s.queued.is_empty()).await;
+    assert!(s.is_running());
+    assert_eq!(user_texts(&s).len(), 1, "not steered in");
+
+    wait_session(&mut rx, id, |s| {
+        s.is_running() && s.queued.is_empty() && spy.count() == 2
+    })
+    .await;
+    wait_status(&mut rx, id, finished).await;
+    assert_eq!(spy.count(), 2, "a new turn handled it");
+    let cfg = spy.last();
+    assert_eq!(cfg.mode, RunMode::SessionReadOnly);
+    assert!(cfg.full_prompt().contains("just look"));
+    assert!(cfg.prompt.contains(READ_ONLY_NOTE), "{}", cfg.prompt);
+}

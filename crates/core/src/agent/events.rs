@@ -812,6 +812,13 @@ pub enum ExecutorCommand {
         blocked: bool,
         note: Option<String>,
     },
+    /// Switch what the session's agent may do. Applies from the next turn: a
+    /// running turn keeps the access it started with. A no-op (no event) when
+    /// the session already has `access`.
+    SetSessionAccess {
+        session_id: Uuid,
+        access: SessionAccess,
+    },
     /// The user is looking at the session: clear `unread`.
     MarkSessionRead {
         session_id: Uuid,
@@ -897,6 +904,7 @@ impl ExecutorCommand {
             | ExecutorCommand::ArchiveSession { session_id, .. }
             | ExecutorCommand::OpenSessionFolder { session_id, .. }
             | ExecutorCommand::SetSessionBlocked { session_id, .. }
+            | ExecutorCommand::SetSessionAccess { session_id, .. }
             | ExecutorCommand::MarkSessionRead { session_id }
             | ExecutorCommand::DeleteSession { session_id } => *session_id,
             ExecutorCommand::CreateCard { card } | ExecutorCommand::SaveCard { card } => card.id,
@@ -1043,6 +1051,7 @@ impl ExecutorCommand {
                 | ExecutorCommand::RenameSession { .. }
                 | ExecutorCommand::ArchiveSession { .. }
                 | ExecutorCommand::SetSessionBlocked { .. }
+                | ExecutorCommand::SetSessionAccess { .. }
                 | ExecutorCommand::MarkSessionRead { .. }
                 | ExecutorCommand::UnqueueSessionMessage { .. }
         )

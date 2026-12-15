@@ -1300,6 +1300,10 @@ body.resizing .info-tip { visibility: hidden; opacity: 0; }
 .diffstat-add { color: var(--green); font-size: 12px; font-variant-numeric: tabular-nums; }
 .diffstat-del { color: var(--red); font-size: 12px; font-variant-numeric: tabular-nums; }
 .badge.warn { color: var(--amber); background: var(--amber-wash); border: 1px solid var(--amber-border); }
+/* A badge that is also a control (the session's access switch). */
+button.badge-toggle { cursor: pointer; font: inherit; font-size: 11px; line-height: inherit; border: 1px solid transparent; }
+button.badge-toggle.warn { border-color: var(--amber-border); }
+button.badge-toggle:hover { border-color: var(--muted); }
 .badge.verified { color: var(--green); background: var(--green-wash); font-weight: 600; }
 .fix-outcomes { display: flex; flex-direction: column; gap: 8px; }
 .fix-outcome-row {

@@ -257,6 +257,10 @@ pub struct Session {
     pub spec: ModelSpec,
     #[serde(default)]
     pub access: SessionAccess,
+    /// The access the latest turn ran with — told apart from `access` when the
+    /// user switched it since, so the resumed agent hears about the change.
+    #[serde(default)]
+    pub ran_access: Option<SessionAccess>,
     pub status: SessionStatus,
     #[serde(default)]
     pub turns: Vec<SessionTurn>,
@@ -323,6 +327,7 @@ impl Session {
             provider,
             spec,
             access,
+            ran_access: None,
             status: SessionStatus::Running,
             turns: vec![SessionTurn::new(SessionTurnKind::User, prompt.trim())
                 .with_attachments(attachments)],
@@ -368,6 +373,19 @@ impl Session {
     pub fn set_blocked(&mut self, blocked: bool, note: Option<String>) {
         self.blocked = blocked;
         self.blocked_note = normalize_blocked_note(blocked, note);
+    }
+
+    /// Switch what the agent may do, from the next turn on. Whether it
+    /// changed. Not activity: `last_activity_at` stays put.
+    pub fn set_access(&mut self, access: SessionAccess) -> bool {
+        let changed = self.access != access;
+        // Saved before `ran_access` existed: a resumable conversation last
+        // ran with the access it has now, so the switch still gets its note.
+        if self.ran_access.is_none() && self.last_session.is_some() {
+            self.ran_access = Some(self.access);
+        }
+        self.access = access;
+        changed
     }
 
     pub fn is_running(&self) -> bool {
@@ -511,6 +529,7 @@ impl Session {
             .flat_map(|t| t.attachments)
             .collect();
         self.last_session = None;
+        self.ran_access = None;
         self.status_note = None;
         self.last_cutoff = None;
         self.bg_tasks.clear();
@@ -1468,5 +1487,37 @@ mod tests {
         obj.remove("last_cutoff");
         let s: Session = serde_json::from_value(v).unwrap();
         assert!(s.bg_tasks.is_empty());
+    }
+
+    #[test]
+    fn set_access_reports_a_change_and_is_not_activity() {
+        let mut s = session();
+        let before = s.last_activity_at;
+        assert!(!s.set_access(SessionAccess::FullAccess));
+        assert!(s.set_access(SessionAccess::ReadOnly));
+        assert_eq!(s.access, SessionAccess::ReadOnly);
+        assert!(!s.set_access(SessionAccess::ReadOnly));
+        assert_eq!(s.last_activity_at, before);
+    }
+
+    #[test]
+    fn switching_a_legacy_resumable_session_backfills_its_ran_access() {
+        let mut s = session();
+        s.last_session = Some("cli".into());
+        assert_eq!(s.ran_access, None);
+        assert!(s.set_access(SessionAccess::ReadOnly));
+        assert_eq!(s.ran_access, Some(SessionAccess::FullAccess));
+        // Never run: nothing to backfill.
+        let mut fresh = session();
+        fresh.set_access(SessionAccess::ReadOnly);
+        assert_eq!(fresh.ran_access, None);
+    }
+
+    #[test]
+    fn sessions_saved_before_access_switching_still_load() {
+        let mut v = serde_json::to_value(session()).unwrap();
+        v.as_object_mut().unwrap().remove("ran_access");
+        let s: Session = serde_json::from_value(v).unwrap();
+        assert_eq!(s.ran_access, None);
     }
 }

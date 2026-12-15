@@ -189,7 +189,12 @@ impl Executor {
                 return Err(CoreError::other("write a message or attach a file"));
             }
             let text = text.trim();
-            if attachments.is_empty() && self.steer_session(id, text, text, now).await {
+            // A switch of access since the running turn started holds the
+            // message back for the next turn, which launches with the new
+            // access — the live agent still runs under the old one.
+            let switched = probe.ran_access.is_some_and(|ran| ran != probe.access);
+            if attachments.is_empty() && !switched && self.steer_session(id, text, text, now).await
+            {
                 return Ok(());
             }
             let turn = SessionTurn::new(SessionTurnKind::User, text.trim())
@@ -538,6 +543,30 @@ impl Executor {
         Ok(())
     }
 
+    pub(super) fn set_session_access(&self, id: Uuid, access: SessionAccess) -> Result<()> {
+        let mut changed = false;
+        let session = self.store.mutate_session(id, |s| {
+            changed = s.set_access(access);
+            Ok(())
+        })?;
+        if !changed {
+            return Ok(());
+        }
+        let when = if session.is_running() {
+            " (from the next turn)"
+        } else {
+            ""
+        };
+        transcript(
+            &self.store,
+            &self.evt_tx,
+            id,
+            format!("⚙ access → {}{when}", access.label()),
+        );
+        self.emit_session(session);
+        Ok(())
+    }
+
     pub(super) fn mark_session_read(&self, id: Uuid) -> Result<()> {
         // Only a real change is worth an event: selection fires this on every
         // open.
@@ -595,6 +624,16 @@ impl Executor {
             SessionAccess::FullAccess => RunMode::SessionFull,
             SessionAccess::ReadOnly => RunMode::SessionReadOnly,
         };
+        // A resumed conversation whose access was switched since its last
+        // turn hears about it: the flag/sandbox enforces the new access, but
+        // the agent would otherwise go on acting under the old one. Only the
+        // prompt carries the note — `input` is what a fresh relaunch replays.
+        let prompt = match session.ran_access {
+            Some(ran) if resume.is_some() && ran != session.access => {
+                with_access_switch(&input.prompt, session.access)
+            }
+            _ => input.prompt.clone(),
+        };
         let claude_auth = self.billing.auth_for(session.provider);
         let cfg = RunConfig {
             provider: session.provider,
@@ -602,7 +641,7 @@ impl Executor {
             spec: session.spec.clone(),
             mode,
             session_id: id,
-            prompt: input.prompt.clone(),
+            prompt,
             // Claude gets it as a system prompt (see `claude::build_args`).
             extra_prompt: (session.provider == Provider::Codex)
                 .then(|| SESSION_STATUS_PROMPT.to_string()),
@@ -649,6 +688,16 @@ impl Executor {
                     return Ok(());
                 }
             }
+        }
+        // Recorded only once the run holds its slot: a start that failed or was
+        // stopped during spin-up never told the agent, so the next launch
+        // still sees the switch and sends the note.
+        let access = session.access;
+        if let Err(e) = self.store.mutate_session(id, |s| {
+            s.ran_access = Some(access);
+            Ok(())
+        }) {
+            tracing::warn!("session {id}: couldn't record the turn's access: {e}");
         }
         tokio::spawn(run_session_actor(SessionRun {
             session_id: id,
@@ -857,6 +906,22 @@ fn with_unresolved(mut input: TurnInput, cut: &[BgTask]) -> TurnInput {
         names.join(", ")
     ));
     input
+}
+
+/// `prompt`, prefixed with a note that the user switched the session to
+/// `access` since the agent's last turn.
+fn with_access_switch(prompt: &str, access: SessionAccess) -> String {
+    let note = match access {
+        SessionAccess::ReadOnly => {
+            "(Note from Usine: the user switched this session to READ-ONLY — from now on \
+             do not create, modify or delete files; inspect and answer only.)"
+        }
+        SessionAccess::FullAccess => {
+            "(Note from Usine: the user switched this session to full access — you may now \
+             edit files and run commands; the earlier read-only restriction no longer applies.)"
+        }
+    };
+    format!("{note}\n\n{prompt}")
 }
 
 /// Tell the agent its previous turn was cut short by the user, as the CLI's
