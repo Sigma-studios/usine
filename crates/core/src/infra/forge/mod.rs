@@ -425,7 +425,8 @@ impl ForgeKind {
     /// the forge doesn't use GitHub's `pull/<n>/head`. `None` means "use
     /// [`crate::GitOps::fetch_pr`]". Azure DevOps publishes no head ref for a
     /// PR (only `refs/pull/<n>/merge`, a merge commit), so the source branch
-    /// itself is fetched.
+    /// itself is fetched. (On GitHub, `fetch_review_head` still falls back to
+    /// the source branch for a same-repo PR whose `pull/<n>/head` is missing.)
     pub fn pr_fetch_ref(self, head_ref: &str) -> Option<String> {
         match self {
             ForgeKind::GitHub => None,

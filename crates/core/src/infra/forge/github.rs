@@ -175,8 +175,9 @@ pub fn pr_push_target_args(pr_number: u64) -> Vec<String> {
 }
 
 /// Map `gh pr view --json headRefName,…` onto [`PrPushTarget`]. `None` for junk
-/// or a payload with no head branch — "can't tell", never "not pushable": the
-/// caller refuses to promise a fix rather than guessing either way.
+/// or a payload with no head branch or no `isCrossRepository` — "can't tell",
+/// never "not pushable": the caller refuses to promise a fix (or to review a
+/// same-named origin branch) rather than guessing either way.
 pub fn parse_push_target(json: &str) -> Option<PrPushTarget> {
     let v: Value = serde_json::from_str(json).ok()?;
     let head_ref = v.get("headRefName").and_then(Value::as_str)?;
@@ -197,6 +198,10 @@ pub fn parse_push_target(json: &str) -> Option<PrPushTarget> {
     } else {
         format!("{owner}/{name}")
     };
+    // Unknown fork-ness is "can't tell", not "same repo": a fork read as ours
+    // would be promised pushes, or have a same-named origin branch reviewed
+    // in its place.
+    let cross_repo = v.get("isCrossRepository").and_then(Value::as_bool)?;
     Some(PrPushTarget {
         head_ref: head_ref.to_string(),
         base_ref: v
@@ -204,10 +209,7 @@ pub fn parse_push_target(json: &str) -> Option<PrPushTarget> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        cross_repo: v
-            .get("isCrossRepository")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        cross_repo,
         head_repo,
         maintainer_can_modify: v
             .get("maintainerCanModify")
@@ -2329,6 +2331,11 @@ mod tests {
         assert!(parse_push_target("not json").is_none());
         assert!(parse_push_target(r#"{"headRefName":""}"#).is_none());
         assert!(parse_push_target("{}").is_none());
+        // No (or a non-bool) `isCrossRepository`: fork-ness unknown.
+        assert!(parse_push_target(r#"{"headRefName":"feat/x"}"#).is_none());
+        assert!(
+            parse_push_target(r#"{"headRefName":"feat/x","isCrossRepository":"no"}"#).is_none()
+        );
     }
 
     #[test]

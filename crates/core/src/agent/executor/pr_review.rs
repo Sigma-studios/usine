@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::diff::{compute_branch_diff, fold_all, fold_unanchorable, DiffData};
-use crate::infra::forge::PrSummary;
+use crate::infra::forge::{PrPushTarget, PrSummary};
 use crate::infra::git::remote_tracking_base;
 use futures::future::BoxFuture;
 
@@ -659,6 +659,10 @@ impl Executor {
     /// `pull/<n>/head` ref (which reaches fork heads too), or the source
     /// branch itself on a forge that publishes no head ref (Azure DevOps —
     /// see [`crate::ForgeKind::pr_fetch_ref`]).
+    ///
+    /// On GitHub, when `pull/<n>/head` is missing (GitHub sometimes never
+    /// builds it), a same-repo PR falls back to its branch on origin; a fork
+    /// PR, or one whose head repo can't be confirmed, still fails.
     pub(super) async fn fetch_review_head(
         &self,
         project: &Project,
@@ -671,9 +675,45 @@ impl Executor {
             .pr_fetch_ref(&task.head_ref)
         {
             None => {
-                self.git
+                let err = match self
+                    .git
                     .fetch_pr(&project.path, task.pr_number, local_branch)
                     .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e,
+                };
+                if !is_missing_remote_ref(&err.to_string()) {
+                    return Err(err);
+                }
+                // GitHub occasionally never (re)builds `refs/pull/<n>/head`. A
+                // same-repo PR's head *is* its branch on origin, so fetch that
+                // instead. Never for a fork (or when we can't tell): a
+                // same-named branch on origin would be someone else's code.
+                let target = self
+                    .forge_for(project)
+                    .pr_push_target(&project.path, task.pr_number)
+                    .await
+                    .ok()
+                    .flatten();
+                let Some(src) = same_repo_head_ref(target.as_ref()) else {
+                    return Err(err);
+                };
+                tracing::warn!(
+                    "review #{}: pull/{}/head missing on origin, fetching {src} instead",
+                    task.pr_number,
+                    task.pr_number
+                );
+                self.git
+                    .fetch_ref(&project.path, &src, local_branch)
+                    .await
+                    .map_err(|e| {
+                        tracing::warn!(
+                            "review #{}: fallback fetch of {src} failed too: {e}",
+                            task.pr_number
+                        );
+                        err
+                    })
             }
             Some(src) => match self.git.fetch_ref(&project.path, &src, local_branch).await {
                 Ok(()) => Ok(()),
@@ -1904,4 +1944,75 @@ pub(super) fn reviewed_commit(task: &ReviewTask, repo: &Path) -> Option<String> 
 fn refused_commit(e: &CoreError) -> bool {
     let msg = e.to_string().to_ascii_lowercase();
     msg.contains("422") && msg.contains("commit")
+}
+
+/// Whether a failed fetch failed because the remote ref doesn't exist (git's
+/// "fatal: couldn't find remote ref …"), as opposed to e.g. a refused update
+/// of a checked-out branch or a network error.
+fn is_missing_remote_ref(msg: &str) -> bool {
+    msg.contains("couldn't find remote ref")
+}
+
+/// The origin ref holding a PR's head, when the forge confirms the head lives
+/// in this repo. `None` for a fork, an unknown target, or an empty branch name.
+fn same_repo_head_ref(target: Option<&PrPushTarget>) -> Option<String> {
+    let t = target?;
+    if t.cross_repo {
+        return None;
+    }
+    let branch = t
+        .head_ref
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&t.head_ref);
+    if branch.is_empty() {
+        return None;
+    }
+    Some(format!("refs/heads/{branch}"))
+}
+
+#[cfg(test)]
+mod head_fallback_tests {
+    use super::*;
+
+    fn target(head_ref: &str, cross_repo: bool) -> PrPushTarget {
+        PrPushTarget {
+            head_ref: head_ref.into(),
+            base_ref: "dev".into(),
+            cross_repo,
+            head_repo: String::new(),
+            maintainer_can_modify: false,
+        }
+    }
+
+    #[test]
+    fn missing_remote_ref_detection() {
+        assert!(is_missing_remote_ref(
+            "git fetch origin +pull/298/head:usine-review/298 failed: fatal: couldn't find remote ref pull/298/head"
+        ));
+        assert!(!is_missing_remote_ref(
+            "fatal: refusing to fetch into branch 'refs/heads/usine-review/298' checked out at '/x'"
+        ));
+        assert!(!is_missing_remote_ref(
+            "fatal: unable to access 'https://github.com/x/y/': Could not resolve host: github.com"
+        ));
+    }
+
+    #[test]
+    fn same_repo_head_ref_rules() {
+        assert_eq!(
+            same_repo_head_ref(Some(&target("fix/x", false))).as_deref(),
+            Some("refs/heads/fix/x")
+        );
+        assert_eq!(
+            same_repo_head_ref(Some(&target("refs/heads/fix/x", false))).as_deref(),
+            Some("refs/heads/fix/x")
+        );
+        assert_eq!(same_repo_head_ref(Some(&target("fix/x", true))), None);
+        assert_eq!(same_repo_head_ref(None), None);
+        assert_eq!(same_repo_head_ref(Some(&target("", false))), None);
+        assert_eq!(
+            same_repo_head_ref(Some(&target("refs/heads/", false))),
+            None
+        );
+    }
 }

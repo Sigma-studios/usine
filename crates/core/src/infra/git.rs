@@ -617,13 +617,13 @@ impl GitOps for RealGit {
     }
 
     async fn fetch_pr(&self, repo: &Path, pr_number: u64, local_branch: &str) -> Result<()> {
-        run_git(repo, &fetch_pr_args(pr_number, local_branch))
+        run_git_c_locale(repo, &fetch_pr_args(pr_number, local_branch))
             .await
             .map(|_| ())
     }
 
     async fn fetch_ref(&self, repo: &Path, src: &str, local_branch: &str) -> Result<()> {
-        run_git(repo, &fetch_ref_args(src, local_branch))
+        run_git_c_locale(repo, &fetch_ref_args(src, local_branch))
             .await
             .map(|_| ())
     }
@@ -707,7 +707,7 @@ impl GitOps for RealGit {
     }
 
     async fn delete_branch(&self, repo: &Path, branch: &str) -> Result<()> {
-        run_git(repo, &delete_branch_args(branch))
+        run_git_c_locale(repo, &delete_branch_args(branch))
             .await
             .map(|_| ())
             .map_err(|e| {
@@ -957,20 +957,34 @@ async fn run_git(cwd: &Path, args: &[String]) -> Result<String> {
     Ok(String::from_utf8_lossy(&run_git_bytes(cwd, args).await?).to_string())
 }
 
+/// Like [`run_git`], but with git's messages forced to untranslated English
+/// (`LC_ALL=C`), for commands whose failure text callers match on ("couldn't
+/// find remote ref", "checked out at") — a localized git would otherwise
+/// slip past those checks. Kept off the general path so hooks run by e.g.
+/// `commit` still see the user's locale.
+async fn run_git_c_locale(cwd: &Path, args: &[String]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&run_git_inner(cwd, args, true).await?).to_string())
+}
+
 /// Like [`run_git`], but hands back stdout untouched — for output that must
 /// stay byte-exact (patches, `-z` path listings), where a lossy UTF-8 pass
 /// would corrupt non-UTF-8 content.
 async fn run_git_bytes(cwd: &Path, args: &[String]) -> Result<Vec<u8>> {
+    run_git_inner(cwd, args, false).await
+}
+
+async fn run_git_inner(cwd: &Path, args: &[String], c_locale: bool) -> Result<Vec<u8>> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd).args(args).kill_on_drop(true);
+    if c_locale {
+        cmd.env("LC_ALL", "C").env_remove("LANGUAGE");
+    }
     let out = timeout(
         GIT_TIMEOUT,
         // `kill_on_drop`: on a timeout the future is dropped, and the git
         // process must die with it — a merge left running would race the
         // `merge --abort` cleanup in `run_merge`.
-        Command::new("git")
-            .current_dir(cwd)
-            .args(args)
-            .kill_on_drop(true)
-            .output(),
+        cmd.output(),
     )
     .await
     .map_err(|_| {

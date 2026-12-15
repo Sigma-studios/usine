@@ -1474,8 +1474,9 @@ pub struct ReviewTask {
     /// Whether the PR merges cleanly, refreshed by every scan.
     #[serde(default)]
     pub mergeable: Mergeable,
-    /// The PR's head branch name (for display; the review checkout uses the
-    /// `pull/<n>/head` ref so it works for forks too).
+    /// The PR's head branch name. Shown in the UI; the review checkout fetches
+    /// GitHub's `pull/<n>/head` (works for forks) and falls back to this branch
+    /// on origin for same-repo PRs when GitHub is missing that ref.
     pub head_ref: String,
     /// The branch the PR targets, used as the diff base for the review agent.
     pub base_ref: String,
