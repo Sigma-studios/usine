@@ -133,6 +133,12 @@ pub fn UsageBar() -> Element {
             }
             {claude}
             {codex}
+            if *crate::keepawake::KEEP_AWAKE.read() == crate::keepawake::AwakeStatus::Holding {
+                span { class: "usage-awake has-tip",
+                    "Keeping awake"
+                    span { class: "info-tip up", "{KEEP_AWAKE_TIP}" }
+                }
+            }
             button {
                 class: "usage-refresh",
                 aria_label: "Refresh usage now",
@@ -166,6 +172,13 @@ pub fn UsageBar() -> Element {
         }
     }
 }
+
+/// The "Keeping awake" chip's tooltip.
+const KEEP_AWAKE_TIP: &str = if cfg!(target_os = "macos") {
+    "Idle sleep blocked while agents run on AC power"
+} else {
+    "Lid close won't suspend while agents run on AC power"
+};
 
 /// A refresh click waiting for its `UsageUpdated`, identified so that neither a
 /// stale safety timer nor a snapshot from before the click can retire it.

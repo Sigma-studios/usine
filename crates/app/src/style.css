@@ -1240,6 +1240,14 @@ body.resizing .info-tip { visibility: hidden; opacity: 0; }
 }
 .usage-credits.exhausted { color: var(--red); border-color: var(--red); }
 .usage-bar .usage-credits .info-tip { left: 0; white-space: normal; width: 300px; font-weight: 400; }
+.usage-awake {
+  flex: none; white-space: nowrap; font-weight: 600; font-size: 11px;
+  padding: 1px 7px; border-radius: 999px;
+  color: var(--green); border: 1px solid var(--green);
+}
+.usage-bar .usage-awake .info-tip { left: 0; font-weight: 400; }
+.usage-bar:has(.usage-awake:hover) > .info-tip { visibility: hidden; opacity: 0; }
+.usage-bar:hover .usage-awake:not(:hover) > .info-tip { visibility: hidden; opacity: 0; }
 .usage-bar:has(.usage-credits:hover) > .info-tip { visibility: hidden; opacity: 0; }
 .usage-bar:hover .usage-credits:not(:hover) > .info-tip { visibility: hidden; opacity: 0; }
 /* The update control, last in the bar: "Check for updates", then the result

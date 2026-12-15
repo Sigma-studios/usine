@@ -69,6 +69,8 @@ pub fn SettingsModal() -> Element {
     let editor_command = settings.editor_command.clone().unwrap_or_default();
     let max_concurrent_runs = settings.max_concurrent_runs;
     let session_notifications = settings.session_notifications;
+    let keep_awake = settings.keep_awake;
+    let awake_status = keep_awake_status_label(&crate::keepawake::KEEP_AWAKE.read());
     let terminal_example = terminal_command_example();
     let mut tab = use_signal(|| SettingsTab::Models);
 
@@ -245,6 +247,28 @@ pub fn SettingsModal() -> Element {
                     }
                     div { class: "hint", "Caps concurrently running agent runs and validation checks across all projects (default 5); further runs queue and start automatically. 0 = unlimited. Agent Chat questions, PR-comment triage, sessions and previews aren't counted." }
                 }
+                div { class: "section",
+                    h3 { "Power" }
+                    div { class: "field",
+                        label { class: "adopt-choice",
+                            input {
+                                r#type: "checkbox",
+                                checked: keep_awake,
+                                onchange: {
+                                    let settings = settings.clone();
+                                    move |_| {
+                                        let mut s = settings.clone();
+                                        s.keep_awake = !keep_awake;
+                                        state.save_settings(s);
+                                    }
+                                },
+                            }
+                            "Keep the computer awake while agents run"
+                        }
+                    }
+                    div { class: "hint", "{KEEP_AWAKE_HINT}" }
+                    div { class: "hint", "Status: {awake_status}" }
+                }
                 ApiCreditsSection {}
                 div { class: "section",
                     h3 { "Sessions" }
@@ -273,6 +297,27 @@ pub fn SettingsModal() -> Element {
                 }
             }
         }
+    }
+}
+
+/// What the keep-awake setting does on this platform.
+const KEEP_AWAKE_HINT: &str = if cfg!(target_os = "macos") {
+    "Only while plugged in. Prevents idle sleep while agents run. Closing the lid still puts the Mac to sleep unless an external display is connected."
+} else if cfg!(target_os = "linux") {
+    "Only while plugged in. Blocks sleep, including closing the lid, until 1 min after the last card run, PR review or session finishes. On battery the computer sleeps as usual. To suspend by hand while this is active, use `systemctl suspend -i`."
+} else {
+    "Not supported on this platform yet."
+};
+
+fn keep_awake_status_label(status: &crate::keepawake::AwakeStatus) -> String {
+    use crate::keepawake::AwakeStatus;
+    match status {
+        AwakeStatus::Disabled => "Off".into(),
+        AwakeStatus::Idle => "Idle: no agents running".into(),
+        AwakeStatus::OnBattery => "On battery: not holding".into(),
+        AwakeStatus::Holding => "Active now".into(),
+        AwakeStatus::Unsupported(why) => format!("Unavailable: {why}"),
+        AwakeStatus::Failed(err) => format!("Failed: {err}"),
     }
 }
 

@@ -25,7 +25,7 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 rfd = "0.17.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
-tokio = { workspace = true, features = ["time", "rt", "process"] }
+tokio = { workspace = true, features = ["time", "rt", "process", "io-util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 usine-core = { path = "../core", default-features = false }
@@ -44,6 +44,10 @@ gtk = "0.18.2"
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSResponder", "NSImage"] }
 objc2-foundation = { version = "0.3.2", features = ["NSData", "NSString"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { workspace = true, features = ["macros"] }
 
 [build-dependencies]
 # Rasterize the single source `logo.svg` into the filled dock/taskbar icon PNG.

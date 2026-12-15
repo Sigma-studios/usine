@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod keepawake;
 mod notify;
 mod state;
 #[cfg(debug_assertions)]
@@ -310,6 +311,7 @@ pub(crate) fn quit_app(
     // Queued ahead of the reaping below, which gives the executor time to
     // write it — but nothing waits for it.
     ui::drafts::save_now(exec);
+    keepawake::release_now();
     exec.shutdown();
     window.set_close_behavior(WindowCloseBehaviour::WindowCloses);
     window.close();
@@ -550,7 +552,10 @@ fn App() -> Element {
     let exec = state.executor_handle();
     let window = dioxus::desktop::window();
     use_wry_event_handler(move |event, _| match event {
-        Event::LoopDestroyed => exec.shutdown(),
+        Event::LoopDestroyed => {
+            keepawake::release_now();
+            exec.shutdown();
+        }
         Event::WindowEvent {
             event: WindowEvent::CloseRequested,
             ..
@@ -575,6 +580,9 @@ fn App() -> Element {
 
     // Persist unsent drafts as typing pauses.
     ui::drafts::use_autosave(state);
+
+    // Hold off sleep (lid close included, on Linux) while agents run on AC.
+    keepawake::use_keep_awake(state);
 
     // Debug-only keystroke-drop harness (inert unless `USINE_STRESS=1`).
     stress::use_stress(state);

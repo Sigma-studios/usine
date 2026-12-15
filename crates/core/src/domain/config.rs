@@ -439,6 +439,10 @@ pub struct AppSettings {
     /// question.
     #[serde(default = "default_true")]
     pub session_notifications: bool,
+    /// Hold off system sleep while agents run and the machine is on AC power.
+    /// Linux also blocks lid-close sleep; macOS blocks idle sleep only.
+    #[serde(default = "default_true")]
+    pub keep_awake: bool,
 }
 
 /// The new-session dialog's remembered choices (see
@@ -498,6 +502,7 @@ impl AppSettings {
             collapsed_columns: Vec::new(),
             session_defaults: None,
             session_notifications: true,
+            keep_awake: true,
         }
     }
 
