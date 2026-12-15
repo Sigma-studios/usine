@@ -12,7 +12,7 @@ use usine_core::{
 use uuid::Uuid;
 
 use super::work::{section_bounds, WorkSection};
-use super::{ago, home_dir, open_file, request_block_session, reveal, shorten_home};
+use super::{ago, home_dir, open_file, request_block_session, reveal, shorten_home, turn_stamp};
 use crate::state::AppState;
 use crate::ui::confirm::{
     request_confirm, request_confirm_with_note, ConfirmAction, ConfirmRequest,
@@ -341,6 +341,7 @@ fn Conversation(session: Session) -> Element {
         }
     });
     let running = session.is_running();
+    let now = usine_core::now_millis();
     let bounds = section_bounds(&session.turns);
     let last_bound = bounds.len().checked_sub(1);
     use_effect(use_reactive!(|n| {
@@ -380,7 +381,10 @@ fn Conversation(session: Session) -> Element {
                             rsx! {
                                 if turn.kind == SessionTurnKind::Notice {
                                     details { key: "{i}", class: "turn turn-notice",
-                                        summary { title: "Usine sent this to the agent", "{head}" }
+                                        summary { title: "Usine sent this to the agent",
+                                            "{head}"
+                                            TurnTime { ts: turn.ts, now }
+                                        }
                                         div { class: "turn-text", "{rest}" }
                                     }
                                 } else {
@@ -392,6 +396,7 @@ fn Conversation(session: Session) -> Element {
                                             div { class: "turn-text", "{turn.text}" }
                                         }
                                         TurnAttachments { paths: turn.attachments.clone() }
+                                        TurnTime { ts: turn.ts, now }
                                     }
                                 }
                                 {work}
@@ -404,6 +409,7 @@ fn Conversation(session: Session) -> Element {
                                 } else {
                                     ArtifactText { text: turn.text.clone(), on_path: open_path }
                                 }
+                                TurnTime { ts: turn.ts, now }
                             }
                             // What the run did after this reply (background
                             // agents reporting, the agent resuming).
@@ -411,15 +417,24 @@ fn Conversation(session: Session) -> Element {
                         },
                         SessionTurnKind::Question => rsx! {
                             div { key: "{i}", class: "turn turn-question",
-                                div { class: "turn-label", "The agent asks" }
+                                div { class: "turn-label",
+                                    "The agent asks"
+                                    TurnTime { ts: turn.ts, now }
+                                }
                                 ArtifactText { text: turn.text.clone(), on_path: open_path, bare: true }
                             }
                         },
                         SessionTurnKind::Error => rsx! {
-                            div { key: "{i}", class: "turn turn-error", "{turn.text}" }
+                            div { key: "{i}", class: "turn turn-error",
+                                "{turn.text}"
+                                TurnTime { ts: turn.ts, now }
+                            }
                         },
                         SessionTurnKind::Interrupted => rsx! {
-                            div { key: "{i}", class: "turn turn-interrupted", "■ {turn.text}" }
+                            div { key: "{i}", class: "turn turn-interrupted",
+                                "■ {turn.text}"
+                                TurnTime { ts: turn.ts, now }
+                            }
                         },
                     }
                 }
@@ -467,6 +482,17 @@ fn Conversation(session: Session) -> Element {
             }
             div { id: "session-end-{id}" }
         }
+    }
+}
+
+/// When a turn happened, in local time; the full date and seconds on hover.
+#[component]
+fn TurnTime(ts: i64, now: i64) -> Element {
+    let Some((short, full)) = turn_stamp(ts, now) else {
+        return rsx! {};
+    };
+    rsx! {
+        span { class: "turn-time", title: "{full}", "{short}" }
     }
 }
 
@@ -625,6 +651,7 @@ fn BgTaskRow(task: BgTask, now: i64, nested: bool) -> Element {
 #[component]
 fn QueuedTurns(session_id: Uuid, turns: Vec<SessionTurn>, running: bool) -> Element {
     let state = use_context::<AppState>();
+    let now = usine_core::now_millis();
     rsx! {
         div { class: "queued-turns",
             div { class: "turn-label",
@@ -641,6 +668,7 @@ fn QueuedTurns(session_id: Uuid, turns: Vec<SessionTurn>, running: bool) -> Elem
                                         div { class: "turn-text", "{turn.text}" }
                                     }
                                     TurnAttachments { paths: turn.attachments.clone() }
+                                    TurnTime { ts, now }
                                 }
                                 button {
                                     class: "chip-remove",
