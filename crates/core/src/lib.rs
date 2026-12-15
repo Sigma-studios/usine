@@ -65,7 +65,8 @@ pub use agent::review::{
 pub use agent::startup::{
     auto_archive_stale_sessions, binary_on_path, reconcile_interrupted_reviews,
     reconcile_interrupted_runs, reconcile_interrupted_sessions, reconcile_orphaned_worktree_stacks,
-    seed_default_provider, sweep_orphan_attachments, sync_base_branches, SESSION_AUTO_ARCHIVE_DAYS,
+    repair_session_costs, seed_default_provider, sweep_orphan_attachments, sync_base_branches,
+    SESSION_AUTO_ARCHIVE_DAYS,
 };
 pub use agent::testing::SCENARIO_FILE;
 pub use agent::usage::{

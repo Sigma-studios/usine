@@ -1883,8 +1883,17 @@ fn handle_review_event(
         AgentEvent::Done { .. }
         | AgentEvent::Task(_)
         | AgentEvent::TurnReply { .. }
-        | AgentEvent::PlanUsage { .. }
-        | AgentEvent::RunCost { .. } => {}
+        | AgentEvent::PlanUsage { .. } => {}
+        // A failed run's own spend (see `Billing::meter`): a retry or
+        // continuation resumes the conversation and reports only what it adds.
+        AgentEvent::RunCost { cost_usd } => {
+            let updated = store.mutate_review_task(review_id, |t| {
+                t.cost += crate::Cost::from_usd(cost_usd);
+                t.updated_at = now_millis();
+                Ok(())
+            })?;
+            let _ = evt_tx.unbounded_send(ExecutorEvent::review_task_updated(updated));
+        }
         // `run_review_actor` continues a `LimitReached` before it gets here;
         // handled as an error should one ever slip through.
         AgentEvent::Error { message } | AgentEvent::LimitReached { message, .. } => {

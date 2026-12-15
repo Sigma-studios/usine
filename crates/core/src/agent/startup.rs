@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::domain::config::AppSettings;
-use crate::domain::model::{now_millis, Provider, ReviewStatus};
-use crate::domain::session::{SessionStatus, SessionTransition, SessionTurn, SessionTurnKind};
+use crate::domain::model::{now_millis, Cost, Provider, ReviewStatus};
+use crate::domain::session::{
+    SessionStatus, SessionTransition, SessionTurn, SessionTurnKind, SESSION_COST_VERSION,
+};
 use crate::domain::state_machine::{transition, Transition};
 use crate::error::Result;
 use crate::infra::forge::detect_forge;
@@ -175,6 +177,47 @@ pub fn auto_archive_stale_sessions(store: &Store, now: i64) -> Result<usize> {
         }
     }
     Ok(archived)
+}
+
+/// Repair session costs counted before per-run accounting: each resumed run
+/// used to add the CLI session's whole running total, so a long session's
+/// stored cost grew with the square of its turns. Where the API-credit ledger
+/// remembers the session's current CLI conversation and its total is lower,
+/// that total replaces the stored cost (dropping conversations before a
+/// `/clear`, which the ledger doesn't know); otherwise the stored figure
+/// stays, as an upper bound. Every old record is marked current, so this runs
+/// once per session. Returns how many costs changed.
+pub fn repair_session_costs(store: &Store) -> Result<usize> {
+    let ledger = store.credit_ledger()?.session_costs;
+    let mut repaired = 0;
+    for session in store.list_sessions()? {
+        if session.cost_version >= SESSION_COST_VERSION {
+            continue;
+        }
+        let real = session
+            .last_session
+            .as_deref()
+            .and_then(|sid| ledger.get(sid))
+            .map(|c| Cost::from_usd(c.cost_usd))
+            .filter(|real| *real < session.cost);
+        store.mutate_session(session.id, |s| {
+            if let Some(real) = real {
+                s.cost = real;
+            }
+            s.cost_version = SESSION_COST_VERSION;
+            Ok(())
+        })?;
+        if let Some(real) = real {
+            tracing::info!(
+                session = %session.id,
+                from = session.cost.as_usd(),
+                to = real.as_usd(),
+                "repaired over-counted session cost"
+            );
+            repaired += 1;
+        }
+    }
+    Ok(repaired)
 }
 
 /// Drop attachment records (and their managed copies) whose id is no longer a
@@ -608,5 +651,67 @@ mod tests {
         };
         assert!(archived(plain));
         assert!(!archived(blocked), "a blocked session stays in its section");
+    }
+
+    #[test]
+    fn repair_session_costs_lowers_over_counted_totals_once() {
+        use crate::domain::model::{Effort, ModelSpec};
+        use crate::domain::session::Session;
+        use crate::infra::persistence::SessionCost;
+
+        let store = Store::open_in_memory().unwrap();
+        let mut ledger = store.credit_ledger().unwrap();
+        for (sid, usd) in [("inflated", 3282.05), ("higher", 50.0)] {
+            ledger.session_costs.insert(
+                sid.into(),
+                SessionCost {
+                    cost_usd: usd,
+                    at: 0,
+                },
+            );
+        }
+        store.save_credit_ledger(&ledger).unwrap();
+        // An old record (version 0) or a new one (current version).
+        let session = |cli: Option<&str>, usd: f64, old: bool| {
+            let mut s = Session::new(
+                uuid::Uuid::new_v4(),
+                PathBuf::from("/tmp"),
+                Provider::Claude,
+                ModelSpec::new("opus", Effort::High),
+                Default::default(),
+                "hi",
+                vec![],
+            );
+            s.last_session = cli.map(str::to_string);
+            s.cost = Cost::from_usd(usd);
+            if old {
+                s.cost_version = 0;
+            }
+            store.upsert_session(&s).unwrap();
+            s.id
+        };
+        let inflated = session(Some("inflated"), 224_110.25, true);
+        let unknown = session(Some("gone"), 62_305.17, true);
+        let higher = session(Some("higher"), 10.0, true);
+        let fresh = session(Some("inflated"), 9_999.0, false);
+
+        assert_eq!(repair_session_costs(&store).unwrap(), 1);
+        let get = |id| store.get_session(id).unwrap();
+        assert_eq!(get(inflated).cost, Cost::from_usd(3282.05));
+        assert_eq!(get(unknown).cost, Cost::from_usd(62_305.17));
+        assert_eq!(get(higher).cost, Cost::from_usd(10.0));
+        assert_eq!(get(fresh).cost, Cost::from_usd(9_999.0), "new records skip");
+        for id in [inflated, unknown, higher, fresh] {
+            assert_eq!(get(id).cost_version, SESSION_COST_VERSION);
+        }
+        // Once only: a later run changes nothing.
+        store
+            .mutate_session(inflated, |s| {
+                s.cost = Cost::from_usd(5000.0);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(repair_session_costs(&store).unwrap(), 0);
+        assert_eq!(get(inflated).cost, Cost::from_usd(5000.0));
     }
 }

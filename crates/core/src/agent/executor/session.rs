@@ -1184,7 +1184,18 @@ async fn run_session_actor(run: SessionRun) {
                 transcript(&store, &evt_tx, id, text);
             }
             // Billing telemetry, swallowed by `Billing::meter`.
-            AgentEvent::PlanUsage { .. } | AgentEvent::RunCost { .. } => {}
+            AgentEvent::PlanUsage { .. } => {}
+            // A failed run's own spend (see `Billing::meter`): the next turn
+            // resumes the conversation and reports only what it adds.
+            AgentEvent::RunCost { cost_usd } => {
+                let updated = store.mutate_session(id, |s| {
+                    s.cost += Cost::from_usd(cost_usd);
+                    Ok(())
+                });
+                if let Ok(s) = updated {
+                    let _ = evt_tx.unbounded_send(ExecutorEvent::session_updated(s));
+                }
+            }
             AgentEvent::Task(task) => {
                 saw_output = true;
                 if let TaskEvent::CutOff { ids } = &task {

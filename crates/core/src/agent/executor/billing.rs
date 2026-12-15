@@ -366,6 +366,12 @@ impl Billing {
     /// consumer can resume (`can_resume`), its message saying where the run
     /// continues; otherwise it becomes an `Error`, so consumers never see a
     /// `LimitReached` they must not act on.
+    ///
+    /// `Done.cost_usd` and `RunCost.cost_usd` leave the meter as the run's
+    /// own spend: the provider reports the CLI session's running total, which
+    /// on `--resume` already holds every earlier run of that session, so the
+    /// meter swaps in the increase `note_cost` works out (a `RunCost` with
+    /// none is dropped). Consumers just add both up.
     pub(super) fn meter(
         self: &Arc<Self>,
         events: BoxStream<'static, AgentEvent>,
@@ -383,19 +389,32 @@ impl Billing {
                         billing.observe_plan_windows(&windows);
                         None
                     }
+                    // A failed run's spend: passed on as its own share, or
+                    // a resumed run after it (retry, cut-off continuation,
+                    // next session turn) would subtract it and nobody count it.
                     AgentEvent::RunCost { cost_usd } => {
-                        billing.note_cost(session.as_deref(), cost_usd, on_credits);
-                        None
+                        let delta = billing.note_cost(session.as_deref(), cost_usd, on_credits);
+                        (delta > 0.0).then_some(AgentEvent::RunCost { cost_usd: delta })
+                    }
+                    AgentEvent::Done {
+                        result,
+                        cost_usd,
+                        usage,
+                    } => {
+                        let delta = billing.note_cost(session.as_deref(), cost_usd, on_credits);
+                        Some(billing.meter_event(
+                            AgentEvent::Done {
+                                result,
+                                cost_usd: delta,
+                                usage,
+                            },
+                            on_credits,
+                            can_resume,
+                        ))
                     }
                     evt => {
-                        match &evt {
-                            AgentEvent::Started { session_id } => {
-                                session = Some(session_id.clone());
-                            }
-                            AgentEvent::Done { cost_usd, .. } => {
-                                billing.note_cost(session.as_deref(), *cost_usd, on_credits)
-                            }
-                            _ => {}
+                        if let AgentEvent::Started { session_id } = &evt {
+                            session = Some(session_id.clone());
                         }
                         Some(billing.meter_event(evt, on_credits, can_resume))
                     }
@@ -499,10 +518,13 @@ impl Billing {
     /// only the increase over the session's last figure is new. Every run's
     /// figure is remembered for that; only a run on credits (`on_credits`)
     /// adds its share to the block's spend and the entered balance's.
-    pub(super) fn note_cost(&self, session: Option<&str>, cost: f64, on_credits: bool) {
+    /// Returns that increase — the run's own spend (the whole figure without
+    /// a session). A session evicted from the ledger (`SESSION_COSTS_CAP`)
+    /// and resumed later counts its whole total once more.
+    pub(super) fn note_cost(&self, session: Option<&str>, cost: f64, on_credits: bool) -> f64 {
         let cost = if cost.is_finite() { cost.max(0.0) } else { 0.0 };
         if cost <= 0.0 {
-            return;
+            return 0.0;
         }
         let mut st = lock(&self.state);
         let delta = match session {
@@ -545,6 +567,7 @@ impl Billing {
         }
         st.ledger_gen += 1;
         self.persist(&st);
+        delta
     }
 
     /// Enter (`Some`, USD) or clear (`None`) the credit balance the bar
@@ -1190,7 +1213,7 @@ mod tests {
         let out = run_on(&b, true, vec![started("s1"), done(1.5)]);
         assert!(matches!(out.last(), Some(AgentEvent::Done { .. })));
         assert!(close(remaining(&b), 8.5));
-        // A failed run's cost counts too, and never reaches the consumer.
+        // A failed run's cost counts too, and reaches the consumer as its own.
         let out = run_on(
             &b,
             true,
@@ -1202,7 +1225,9 @@ mod tests {
                 },
             ],
         );
-        assert!(!out.iter().any(|e| matches!(e, AgentEvent::RunCost { .. })));
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, AgentEvent::RunCost { cost_usd } if (*cost_usd - 0.25).abs() < 1e-9)));
         assert!(close(remaining(&b), 8.25));
         // Plan-billed runs don't touch it.
         run_on(&b, false, vec![started("s3"), done(4.0)]);
@@ -1247,6 +1272,67 @@ mod tests {
             b.note_cost(Some(&format!("x{i}")), 0.01, false);
         }
         assert_eq!(lock(&b.state).ledger.session_costs.len(), SESSION_COSTS_CAP);
+    }
+
+    /// The run's own spend, as consumers see it on `Done`.
+    fn done_cost(events: &[AgentEvent]) -> f64 {
+        events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::Done { cost_usd, .. } => Some(*cost_usd),
+                _ => None,
+            })
+            .expect("a Done")
+    }
+
+    #[test]
+    fn done_carries_only_the_runs_own_spend() {
+        let (b, _rx) = billing();
+        // Each resumed run reports the session's running total.
+        let first = run_on(&b, false, vec![started("s"), done(2.0)]);
+        assert!(close(Some(done_cost(&first)), 2.0));
+        let second = run_on(&b, false, vec![started("s"), done(2.5)]);
+        assert!(close(Some(done_cost(&second)), 0.5));
+        // A total below the last: the CLI started over, all of it is new.
+        let restarted = run_on(&b, false, vec![started("s"), done(0.25)]);
+        assert!(close(Some(done_cost(&restarted)), 0.25));
+        // A failed run's spend goes out as its own share, and is remembered
+        // so the next run doesn't recount it.
+        let failed = run_on(
+            &b,
+            false,
+            vec![
+                started("s"),
+                AgentEvent::RunCost { cost_usd: 1.0 },
+                AgentEvent::Error {
+                    message: "boom".into(),
+                },
+            ],
+        );
+        assert!(failed
+            .iter()
+            .any(|e| matches!(e, AgentEvent::RunCost { cost_usd } if (*cost_usd - 0.75).abs() < 1e-9)));
+        // Nothing new since: no `RunCost` at all.
+        let idle = run_on(
+            &b,
+            false,
+            vec![
+                started("s"),
+                AgentEvent::RunCost { cost_usd: 1.0 },
+                AgentEvent::Error {
+                    message: "boom".into(),
+                },
+            ],
+        );
+        assert!(!idle.iter().any(|e| matches!(e, AgentEvent::RunCost { .. })));
+        let after_error = run_on(&b, false, vec![started("s"), done(1.5)]);
+        assert!(close(Some(done_cost(&after_error)), 0.5));
+        // No session to compare with: the whole figure passes on.
+        let anonymous = run_on(&b, false, vec![done(0.75)]);
+        assert!(close(Some(done_cost(&anonymous)), 0.75));
+        // Nothing (or nonsense) reported: nothing spent.
+        let free = run_on(&b, false, vec![started("t"), done(f64::NAN)]);
+        assert_eq!(done_cost(&free), 0.0);
     }
 
     #[test]

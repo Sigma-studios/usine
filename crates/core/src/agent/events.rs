@@ -53,7 +53,10 @@ pub enum AgentEvent {
     /// messages). Only session runs emit it; their final `Done` then carries
     /// just the run's cost and usage.
     TurnReply { text: String },
-    /// The run finished successfully.
+    /// The run finished successfully. Providers set `cost_usd` to the CLI
+    /// session's running total; the executor's billing meter turns it into
+    /// this run's own spend before consumers see it (see
+    /// `executor/billing.rs`).
     Done {
         result: String,
         cost_usd: f64,
@@ -81,8 +84,9 @@ pub enum AgentEvent {
     /// What a run that ended on an error had spent (the CLI's cumulative
     /// `total_cost_usd`, USD), sent just before its `Error`/`LimitReached`. A
     /// successful run's cost rides on `Done` instead. The executor's billing
-    /// counts it against the API credit balance and swallows it: run
-    /// consumers never see it.
+    /// counts it against the API credit balance and passes on only the run's
+    /// own share (like `Done.cost_usd`), which consumers add to the cost of
+    /// the card, session or review the run is for.
     RunCost { cost_usd: f64 },
     /// A background task (subagent or command) started, progressed or ended.
     /// Only sessions see these: card runs deny the `Agent`/`Task` tools.

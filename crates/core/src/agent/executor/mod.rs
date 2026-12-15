@@ -3538,6 +3538,28 @@ mod tests {
         assert_eq!(got.cost, crate::Cost::from_usd(0.1));
     }
 
+    /// A failed run's own spend (the billing meter's `RunCost`) lands on the
+    /// card: the resumed run after it reports only what it adds.
+    #[test]
+    fn a_failed_runs_cost_is_added_to_the_card() {
+        let (store, card) = designing_card();
+        let (evt_tx, _evt_rx) = mpsc::unbounded::<ExecutorEvent>();
+        for cost_usd in [0.75, 0.5] {
+            handle_event(
+                &store,
+                &evt_tx,
+                card.id,
+                RunMode::Implement,
+                AgentEvent::RunCost { cost_usd },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store.get_card(card.id).unwrap().cost,
+            crate::Cost::from_usd(1.25)
+        );
+    }
+
     /// The headless CLI never exposes ExitPlanMode, so a plan run normally ends
     /// with the plan written inline as its final result and no `PlanReady` event
     /// at all. That must surface for approval, not fail the card.

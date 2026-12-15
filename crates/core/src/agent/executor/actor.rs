@@ -1456,10 +1456,17 @@ pub(super) fn handle_event(
         // Card runs deny the background-agent tools.
         // Billing telemetry, swallowed by `Billing::meter`.
         // `TurnReply`: only session runs emit it.
-        AgentEvent::Task(_)
-        | AgentEvent::TurnReply { .. }
-        | AgentEvent::PlanUsage { .. }
-        | AgentEvent::RunCost { .. } => {}
+        AgentEvent::Task(_) | AgentEvent::TurnReply { .. } | AgentEvent::PlanUsage { .. } => {}
+        // A failed run's own spend (see `Billing::meter`): the run resumed
+        // after it reports only what it adds, so count it now.
+        AgentEvent::RunCost { cost_usd } => {
+            let updated = store.mutate_card(card_id, |c| {
+                c.cost += crate::Cost::from_usd(cost_usd);
+                c.updated_at = now_millis();
+                Ok(())
+            })?;
+            let _ = evt_tx.unbounded_send(ExecutorEvent::updated(updated));
+        }
         AgentEvent::PlanReady { plan } => {
             // A plan run whose ExitPlanMode draft is a no-work verdict parks on
             // the verdict, not on an approvable "plan".

@@ -283,6 +283,11 @@ pub struct Session {
     pub blocked_note: Option<String>,
     #[serde(rename = "cost_usd", default)]
     pub cost: Cost,
+    /// How `cost` was counted: below [`SESSION_COST_VERSION`] it predates
+    /// per-run accounting and summed every resumed run's running total (see
+    /// `startup::repair_session_costs`).
+    #[serde(default)]
+    pub cost_version: u8,
     /// What the agent last said it is doing; cleared whenever a turn starts.
     #[serde(default)]
     pub status_note: Option<StatusNote>,
@@ -305,6 +310,9 @@ pub struct Session {
     #[serde(default)]
     pub awaiting_background: bool,
 }
+
+/// The current [`Session::cost_version`]: 1 counts each run's own spend.
+pub const SESSION_COST_VERSION: u8 = 1;
 
 impl Session {
     /// A new session whose first turn is `prompt` (+ `attachments`). Starts
@@ -339,6 +347,7 @@ impl Session {
             blocked: false,
             blocked_note: None,
             cost: Cost::ZERO,
+            cost_version: SESSION_COST_VERSION,
             status_note: None,
             queued: Vec::new(),
             bg_tasks: Vec::new(),

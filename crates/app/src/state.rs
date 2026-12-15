@@ -232,6 +232,10 @@ impl AppState {
         // `#[serde(default)]` fields (or the Cost change) round-trip — otherwise
         // native_db rejects the next edit/delete of them with IncorrectInputData.
         store.canonicalize_records();
+        // After canonicalizing: edits of records predating newer fields fail.
+        if let Err(e) = usine_core::repair_session_costs(&store) {
+            tracing::warn!("could not repair session costs: {e}");
+        }
         if !demo_mode() {
             // Files staged in a new-session dialog that never got to clean up
             // (a crash, a force quit).

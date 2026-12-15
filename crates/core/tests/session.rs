@@ -291,6 +291,8 @@ async fn a_follow_up_resumes_the_stored_conversation() {
     create(&handle, id, folder.path(), "first");
     let s = wait_status(&mut rx, id, finished).await;
     let cli_session = s.last_session.clone().unwrap();
+    let first_cost = s.cost;
+    assert!(first_cost > usine_core::Cost::ZERO);
 
     handle.send(ExecutorCommand::SendSessionMessage {
         session_id: id,
@@ -303,6 +305,9 @@ async fn a_follow_up_resumes_the_stored_conversation() {
     let cfg = spy.last();
     assert_eq!(cfg.resume_session.as_deref(), Some(cli_session.as_str()));
     assert_eq!(cfg.full_prompt(), "second");
+    // The resumed run reports the conversation's running total (as the CLI
+    // does); only its own spend is added, not the first turn's again.
+    assert_eq!(s.cost.cents(), 2 * first_cost.cents());
     let kinds: Vec<_> = s.turns.iter().map(|t| t.kind).collect();
     assert_eq!(
         kinds,

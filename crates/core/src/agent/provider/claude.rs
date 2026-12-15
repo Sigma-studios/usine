@@ -764,6 +764,8 @@ impl TurnGate {
                         self.answer = Some(result.clone());
                     }
                     // `total_cost_usd` is cumulative for the process: the last wins.
+                    // It also spans earlier runs on `--resume`; the executor's
+                    // billing meter subtracts those.
                     self.held = Some(AgentEvent::Done {
                         result,
                         cost_usd,
