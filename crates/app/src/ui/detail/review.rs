@@ -14,6 +14,7 @@ use crate::ui::diffdialog::{event_value, open_review_diff, open_review_diff_at, 
 use crate::ui::icons::IconDiff;
 use crate::ui::reviewdraft;
 use crate::ui::textfield::use_push_back;
+use crate::ui::time::Stamp;
 use crate::ui::widgets::{ArtifactText, SeverityPicker};
 use crate::ui::{Panel, PanelResizer};
 
@@ -215,6 +216,11 @@ fn ReviewPanel(task: ReviewTask) -> Element {
                 div { class: "section", div { class: "hint", "Reading the diff and drafting comments…" } }
             },
             ReviewStatus::AwaitingValidation { drafts, summary, event } => rsx! {
+                if let Some(at) = task.drafted_at {
+                    div { class: "section-stamp",
+                        Stamp { ts: at, prefix: "Review drafted" }
+                    }
+                }
                 DraftSelection {
                     review_id: id,
                     drafts: drafts.clone(),
@@ -226,13 +232,21 @@ fn ReviewPanel(task: ReviewTask) -> Element {
                 div { class: "section",
                     h3 { "Review" }
                     div { class: "reviewed-tag", "✓ published" }
-                    div { class: "hint", "This review was submitted to {host}." }
+                    div { class: "hint",
+                        "This review was submitted to {host}. "
+                        Stamp {
+                            ts: task.published_at.unwrap_or(0),
+                            prefix: "Published",
+                            extra: vec![("Drafted".to_string(), task.drafted_at.unwrap_or(0))],
+                        }
+                    }
                 }
             },
             ReviewStatus::Fixing { comments, .. } => rsx! {
                 div { class: "section",
                     h3 { "Fixing" }
                     div { class: "reviewed-tag", "✓ published" }
+                    Stamp { ts: task.published_at.unwrap_or(0), prefix: "Published" }
                     div { class: "hint",
                         "The review is already on {host} — each comment says you'll fix it yourself.                          An agent is applying the {comments.len()} comment(s) you took on, in the PR's                          own checkout. Nothing is pushed until you've read the diff."
                     }

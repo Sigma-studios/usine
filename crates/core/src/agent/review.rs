@@ -245,6 +245,7 @@ pub fn parse_self_review(text: &str) -> Vec<FixVerdict> {
                 line: r.line,
                 body: r.issue,
                 review_body_of: None,
+                created_at: 0,
             },
             selected: r.worth_fixing,
             worth_fixing: r.worth_fixing,
@@ -567,6 +568,7 @@ mod tests {
                 line: Some(1),
                 body: "c1".into(),
                 review_body_of: None,
+                created_at: 0,
             },
             ReviewComment {
                 id: 2,
@@ -575,6 +577,7 @@ mod tests {
                 line: None,
                 body: "c2".into(),
                 review_body_of: None,
+                created_at: 0,
             },
         ];
         // Only a verdict for id 1; id 2 must be backfilled as worth-fixing.
@@ -600,6 +603,7 @@ mod tests {
             line: None,
             body: "## Report\n\nno concerns".into(),
             review_body_of: Some("argus@2026-08-21T13:58:00Z".into()),
+            created_at: 0,
         }];
         let text = "```usine-review\n[{\"id\":9000000000000000,\"worth_fixing\":false,\"opinion\":\"a pass report\",\"reply\":\"thanks!\"}]\n```";
         let v = parse_triage(text, &comments);
@@ -618,6 +622,7 @@ mod tests {
                 line: Some(1),
                 body: "c1".into(),
                 review_body_of: None,
+                created_at: 0,
             },
             ReviewComment {
                 id: 2,
@@ -626,6 +631,7 @@ mod tests {
                 line: None,
                 body: "c2".into(),
                 review_body_of: None,
+                created_at: 0,
             },
         ];
         // The second item's id overflows u64 (an agent echoing a big id back

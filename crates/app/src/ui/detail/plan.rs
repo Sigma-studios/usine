@@ -8,10 +8,19 @@ use uuid::Uuid;
 use crate::state::AppState;
 use crate::ui::drafts;
 use crate::ui::textfield::use_push_back;
+use crate::ui::time::Stamp;
 use crate::ui::widgets::{ArtifactTabs, ArtifactText};
 
 #[component]
-pub(super) fn PlanApproval(card_id: Uuid, plan: String) -> Element {
+pub(super) fn PlanApproval(
+    card_id: Uuid,
+    plan: String,
+    /// When the plan landed, epoch millis.
+    drafted_at: i64,
+    /// When the run that drafted it started: answers given after this can't
+    /// have been read by it.
+    run_started_at: i64,
+) -> Element {
     let state = use_context::<AppState>();
     let (clean_plan, questions) = usine_core::parse_plan(&plan);
     let block_malformed = usine_core::plan_block_malformed(&plan);
@@ -47,7 +56,14 @@ pub(super) fn PlanApproval(card_id: Uuid, plan: String) -> Element {
 
     rsx! {
         div { class: "section",
-            h3 { "Proposed plan" }
+            h3 {
+                "Proposed plan"
+                Stamp {
+                    ts: drafted_at,
+                    prefix: "Drafted",
+                    inline: vec![("run started".to_string(), run_started_at)],
+                }
+            }
             // The prose plan is the payload — it is what the implement run
             // receives — so it is the default tab and never replaced. The rest
             // is the agent's own outline of it, shown only when it emitted one.

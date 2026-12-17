@@ -48,8 +48,8 @@ impl Executor {
     /// gate's "reevaluate comments" offer. The reviews come from the same tick so
     /// the panel can't badge a review it doesn't yet list. Triage stays manual;
     /// this only refreshes what the card knows. Best-effort per card: a failed
-    /// fetch is logged and skipped, and a `CardUpdated` is emitted only when
-    /// something actually changed.
+    /// fetch is logged and skipped. Every polled card gets a `CardUpdated`, as
+    /// its `pr_polled_at` moves on each tick.
     pub(super) async fn poll_pr_comments(&self, project: &Project) -> Result<()> {
         for card in self.store.list_cards_for_project(project.id)? {
             if !matches!(
@@ -115,14 +115,9 @@ impl Executor {
             let mergeable = settled_mergeable.unwrap_or(card.mergeable);
             let clear_stale = settled_mergeable.is_some_and(|m| m != Mergeable::Unknown)
                 && card.mergeable_stale_since.is_some();
-            let card = if by_reviewer != card.reviewer_comment_count
-                || total != card.comment_count
-                || unanswered != card.unanswered_count
-                || reviews != card.reviews
-                || checks != card.checks
-                || mergeable != card.mergeable
-                || clear_stale
-            {
+            // Written on every tick, not only when a value changed: the
+            // panel's "checked … ago" reads `pr_polled_at`.
+            let card = {
                 // Deliberately don't bump `updated_at`: a background refresh isn't
                 // a user-facing edit and shouldn't reorder the board. The fetch
                 // above ran unlocked, so the executor may have rewritten the card
@@ -134,7 +129,6 @@ impl Executor {
                 // polled states or swapped PRs, and per field only overwrite what
                 // nobody touched since the snapshot. The concurrent writer's
                 // fresher knowledge wins; the next tick refetches against it.
-                let mut changed = false;
                 let updated = self.store.mutate_card(card.id, |c| {
                     if c.pr.as_ref().map(|p| p.number) != Some(pr_number)
                         || !matches!(
@@ -144,47 +138,37 @@ impl Executor {
                     {
                         return Ok(());
                     }
+                    c.pr_polled_at = now_millis();
                     if c.reviewer_comment_count == card.reviewer_comment_count {
-                        changed |= c.reviewer_comment_count != by_reviewer;
                         c.reviewer_comment_count = by_reviewer;
                     }
                     if c.comment_count == card.comment_count {
-                        changed |= c.comment_count != total;
                         c.comment_count = total;
                     }
                     if c.unanswered_count == card.unanswered_count {
-                        changed |= c.unanswered_count != unanswered;
                         c.unanswered_count = unanswered;
                     }
                     if c.reviews == card.reviews {
-                        changed |= c.reviews != reviews;
                         c.reviews = reviews;
                     }
                     if c.checks == card.checks {
-                        changed |= c.checks != checks;
                         c.checks = checks;
                         if checks != CheckStatus::Pending {
                             c.ci_awaited_since = None;
                         }
                     }
                     if c.mergeable == card.mergeable {
-                        changed |= c.mergeable != mergeable;
                         c.mergeable = mergeable;
                         if clear_stale && c.mergeable_stale_since == card.mergeable_stale_since {
-                            changed |= c.mergeable_stale_since.is_some();
                             c.mergeable_stale_since = None;
                         }
                     }
                     Ok(())
                 })?;
-                if changed {
-                    let _ = self
-                        .evt_tx
-                        .unbounded_send(ExecutorEvent::updated(updated.clone()));
-                }
+                let _ = self
+                    .evt_tx
+                    .unbounded_send(ExecutorEvent::updated(updated.clone()));
                 updated
-            } else {
-                card
             };
             // Checked on every tick rather than only when the refresh above saw a
             // change: a card whose approval landed before this auto-advance
@@ -1009,6 +993,7 @@ impl Executor {
         let updated = self.store.mutate_review_task(review_id, |t| {
             t.status = ReviewStatus::Reviewed;
             t.updated_at = now_millis();
+            t.published_at = Some(t.updated_at);
             Ok(())
         })?;
         let _ = self
@@ -1139,6 +1124,7 @@ impl Executor {
                 note: String::new(),
             };
             t.updated_at = now_millis();
+            t.published_at = Some(t.updated_at);
             Ok(())
         })?;
         let _ = self
@@ -1840,6 +1826,7 @@ fn finalize_review(
             event,
         };
         t.updated_at = now_millis();
+        t.drafted_at = Some(t.updated_at);
         Ok(())
     })?;
     let _ = evt_tx.unbounded_send(ExecutorEvent::review_task_updated(updated));

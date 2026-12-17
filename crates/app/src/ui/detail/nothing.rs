@@ -12,6 +12,7 @@ use crate::state::AppState;
 use crate::ui::confirm::{request_confirm, ConfirmAction, ConfirmRequest};
 use crate::ui::drafts;
 use crate::ui::textfield::use_push_back;
+use crate::ui::time::Stamp;
 use crate::ui::widgets::ArtifactText;
 
 #[component]
@@ -20,6 +21,8 @@ pub(super) fn NothingToDoPanel(
     phase: NoWorkPhase,
     kind: NoWorkKind,
     explanation: String,
+    /// When the verdict landed, epoch millis.
+    at: i64,
 ) -> Element {
     let state = use_context::<AppState>();
     let mut note = drafts::use_draft(card_id, "nothing.note", String::new);
@@ -65,7 +68,10 @@ pub(super) fn NothingToDoPanel(
 
     rsx! {
         div { class: "section",
-            h3 { "Nothing to do" }
+            h3 {
+                "Nothing to do"
+                Stamp { ts: at }
+            }
             div { class: "hint", "{subtitle}" }
             if explanation.trim().is_empty() {
                 div { class: "hint", "The agent gave no explanation — see the transcript." }

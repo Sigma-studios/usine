@@ -381,6 +381,19 @@ pub struct Handoff {
     /// the next revision that applies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revision_malformed: bool,
+    /// Not part of the payload: when the implement run's hand-off was stored,
+    /// epoch millis, stamped by the executor (`0` for older records). What the
+    /// agent sends here is ignored — [`parse_handoff`] rebuilds the struct.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub written_at: i64,
+    /// Not part of the payload: when a later run last revised the tests,
+    /// risks or questions, epoch millis. Stamped by the executor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revised_at: Option<i64>,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 fn v1() -> u8 {
@@ -398,6 +411,8 @@ impl Default for Handoff {
             questions: Vec::new(),
             malformed: false,
             revision_malformed: false,
+            written_at: 0,
+            revised_at: None,
         }
     }
 }
@@ -425,6 +440,8 @@ pub fn parse_handoff(text: &str) -> Option<Handoff> {
         v: raw.v,
         malformed: false,
         revision_malformed: false,
+        written_at: 0,
+        revised_at: None,
         summary: raw.summary.trim().to_string(),
         changes: raw
             .changes

@@ -478,6 +478,7 @@ fn the_no_verdict_filler_is_not_sent_as_an_assessment() {
             line: Some(12),
             body: "This looks off.".into(),
             review_body_of: None,
+            created_at: 0,
         },
         worth_fixing: true,
         severity: String::new(),

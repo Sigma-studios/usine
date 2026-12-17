@@ -312,6 +312,12 @@ struct CardAnswerRecord {
     pending_change: String,
     #[serde(default)]
     unread: bool,
+    /// When the stashed `question` was sent, ms (`0` when none is stashed).
+    #[serde(default)]
+    question_at: i64,
+    /// When the stashed `pending_change` was sent, ms.
+    #[serde(default)]
+    pending_change_at: i64,
 }
 
 impl CardAnswerRecord {
@@ -323,6 +329,7 @@ impl CardAnswerRecord {
                 question: self.question,
                 answer: self.answer,
                 asked_at: 0,
+                sent_at: 0,
                 kind: ExchangeKind::Question,
             }]
         } else {
@@ -989,14 +996,16 @@ impl Store {
 
     pub fn upsert_card(&self, card: &Card) -> Result<()> {
         self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardRecord> = rw.get().primary(card.id.to_string())?;
+            let mut card = card.clone();
+            card.stamp_transition(old.as_ref().map(|o| &o.card), crate::now_millis());
             let rec = CardRecord {
                 id: card.id.to_string(),
                 project_id: card.project_id.to_string(),
-                card: card.clone(),
+                card,
             };
-            let db = self.db()?;
-            let rw = db.rw_transaction()?;
-            let old: Option<CardRecord> = rw.get().primary(rec.id.clone())?;
             match old {
                 Some(old) => rw.update(old, rec)?,
                 None => rw.insert(rec)?,
@@ -1024,6 +1033,7 @@ impl Store {
                 .ok_or_else(|| CoreError::NotFound(format!("card {id}")))?;
             let mut card = old.card.clone();
             f(&mut card)?;
+            card.stamp_transition(Some(&old.card), crate::now_millis());
             let rec = CardRecord {
                 id: card.id.to_string(),
                 project_id: card.project_id.to_string(),
@@ -1144,6 +1154,12 @@ impl Store {
                     .map(|o| o.pending_change.clone())
                     .unwrap_or_default(),
                 unread: prior.unread,
+                question_at: if question.is_empty() {
+                    0
+                } else {
+                    crate::now_millis()
+                },
+                pending_change_at: old.as_ref().map_or(0, |o| o.pending_change_at),
             };
             match old {
                 Some(old) => rw.update(old, rec)?,
@@ -1180,6 +1196,7 @@ impl Store {
                 question: old.as_ref().map(|o| o.question.clone()).unwrap_or_default(),
                 answer: answer.to_string(),
                 asked_at: crate::now_millis(),
+                sent_at: old.as_ref().map_or(0, |o| o.question_at),
                 kind: ExchangeKind::Question,
             });
             let rec = CardAnswerRecord {
@@ -1194,6 +1211,8 @@ impl Store {
                     .unwrap_or_default(),
                 // The board flags it until the card is opened.
                 unread: true,
+                question_at: 0,
+                pending_change_at: old.as_ref().map_or(0, |o| o.pending_change_at),
             };
             match old {
                 Some(old) => rw.update(old, rec)?,
@@ -1218,6 +1237,11 @@ impl Store {
                 Some(old) => {
                     let rec = CardAnswerRecord {
                         pending_change: feedback.to_string(),
+                        pending_change_at: if feedback.is_empty() {
+                            0
+                        } else {
+                            crate::now_millis()
+                        },
                         ..old.clone()
                     };
                     rw.update(old, rec)?;
@@ -1227,6 +1251,7 @@ impl Store {
                 None => rw.insert(CardAnswerRecord {
                     card_id: card_id.to_string(),
                     pending_change: feedback.to_string(),
+                    pending_change_at: crate::now_millis(),
                     ..Default::default()
                 })?,
             }
@@ -1266,6 +1291,7 @@ impl Store {
                     .unwrap_or_default(),
                 answer: recap.to_string(),
                 asked_at: crate::now_millis(),
+                sent_at: old.as_ref().map_or(0, |o| o.pending_change_at),
                 kind: ExchangeKind::Change,
             });
             let rec = CardAnswerRecord {
@@ -1277,6 +1303,8 @@ impl Store {
                 superseded: false,
                 pending_change: String::new(),
                 unread: old.as_ref().is_some_and(|o| o.unread),
+                question_at: old.as_ref().map_or(0, |o| o.question_at),
+                pending_change_at: 0,
             };
             match old {
                 Some(old) => rw.update(old, rec)?,
@@ -1304,6 +1332,7 @@ impl Store {
                 question: format!("Update from {base}"),
                 answer: recap.to_string(),
                 asked_at: crate::now_millis(),
+                sent_at: 0,
                 kind: ExchangeKind::Update,
             });
             let rec = match &old {
@@ -2857,6 +2886,55 @@ mod tests {
     }
 
     #[test]
+    fn exchanges_remember_when_they_were_sent() {
+        let store = Store::open_in_memory().unwrap();
+        let id = Uuid::new_v4();
+        let before = crate::now_millis();
+        store.set_question(id, "why?").unwrap();
+        store.set_answer(id, "because").unwrap();
+        store.set_pending_change(id, "do it").unwrap();
+        store.record_change(id, "done").unwrap();
+        let log = store.get_answers(id).unwrap().exchanges;
+        assert_eq!(log.len(), 2);
+        for ex in &log {
+            assert!(ex.sent_at >= before, "{ex:?}");
+            assert!(ex.asked_at >= ex.sent_at, "{ex:?}");
+        }
+        // A consumed stash doesn't leak its time into the next exchange.
+        store.record_update(id, "main", "merged").unwrap();
+        assert_eq!(store.get_answers(id).unwrap().exchanges[2].sent_at, 0);
+    }
+
+    #[test]
+    fn card_writes_stamp_state_changes() {
+        let store = Store::open_in_memory().unwrap();
+        let card = sample_card(&store);
+        let created = store.get_card(card.id).unwrap().state_since;
+        assert!(created > 0);
+        let same = store.mutate_card(card.id, |c| {
+            c.title = "renamed".into();
+            Ok(())
+        });
+        assert_eq!(same.unwrap().state_since, created);
+        let running = store
+            .mutate_card(card.id, |c| {
+                c.state = crate::domain::model::CardState::Designing(
+                    crate::domain::model::DesignSub::Running,
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(running.state_since >= created);
+        assert_eq!(running.run_started_at, Some(running.state_since));
+        // upsert stamps too.
+        let mut back = running.clone();
+        back.state = crate::domain::model::CardState::StartingBlock;
+        back.state_since = 1;
+        store.upsert_card(&back).unwrap();
+        assert!(store.get_card(card.id).unwrap().state_since >= running.state_since);
+    }
+
+    #[test]
     fn mutate_card_is_atomic_read_modify_write() {
         let store = Store::open_in_memory().unwrap();
         let project = Project::new("p", PathBuf::from("/tmp/p"), ProjectConfig::default());
@@ -3076,6 +3154,7 @@ mod tests {
                 superseded: false,
                 pending_change: String::new(),
                 unread: false,
+                ..Default::default()
             })
             .unwrap();
             rw.commit().unwrap();

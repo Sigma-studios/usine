@@ -23,6 +23,7 @@ mod settings;
 mod shortcuts;
 mod sidebar;
 mod textfield;
+pub(crate) mod time;
 mod update;
 mod usagebar;
 mod widgets;

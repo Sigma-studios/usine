@@ -602,6 +602,9 @@ fn App() -> Element {
     // Persist unsent drafts as typing pauses.
     ui::drafts::use_autosave(state);
 
+    // Keep the relative "… ago" stamps current.
+    ui::time::use_clock();
+
     // Hold off sleep (lid close included, on Linux) while agents run on AC.
     keepawake::use_keep_awake(state);
 

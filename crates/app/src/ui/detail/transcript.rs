@@ -6,6 +6,7 @@ use usine_core::ExecutorCommand;
 use uuid::Uuid;
 
 use crate::state::AppState;
+use crate::ui::time::stamp_title;
 
 #[component]
 pub(crate) fn TranscriptView(id: Uuid) -> Element {
@@ -60,6 +61,10 @@ pub(crate) fn TranscriptView(id: Uuid) -> Element {
     if lines.is_empty() {
         return rsx! {};
     }
+    // Not the ticking clock: a day prefix only needs to be right when the
+    // feed renders, and subscribing every line to the tick would re-render
+    // the whole window twice a minute.
+    let now = usine_core::now_millis();
     rsx! {
         div { class: "section",
             h3 { "Activity" }
@@ -70,7 +75,7 @@ pub(crate) fn TranscriptView(id: Uuid) -> Element {
                     }
                     for (i, (ts, line)) in lines.iter().enumerate() {
                         div { key: "{hidden + i}", class: line_class(line),
-                            span { class: "ts", "{fmt_time(*ts)} " }
+                            span { class: "ts log-time", title: stamp_title(*ts), "{fmt_time(*ts, now)} " }
                             span { "{line}" }
                         }
                     }
@@ -79,7 +84,7 @@ pub(crate) fn TranscriptView(id: Uuid) -> Element {
                     // harness can measure against the real baseline.
                     for (ts, line) in lines.iter() {
                         div { class: "line",
-                            span { class: "ts", "{fmt_time(*ts)} " }
+                            span { class: "ts log-time", title: stamp_title(*ts), "{fmt_time(*ts, now)} " }
                             span { "{line}" }
                         }
                     }
@@ -98,11 +103,8 @@ fn line_class(line: &str) -> &'static str {
     }
 }
 
-/// Format a unix-millis timestamp as local `HH:MM:SS`.
-fn fmt_time(ms: i64) -> String {
-    use chrono::{Local, TimeZone};
-    match Local.timestamp_millis_opt(ms).single() {
-        Some(dt) => dt.format("%H:%M:%S").to_string(),
-        None => String::new(),
-    }
+/// A line's local clock time: `HH:MM:SS` today, with a day prefix
+/// ("Yesterday 14:32:07", "Mon 14:32:07", …) for older lines.
+fn fmt_time(ms: i64, now: i64) -> String {
+    crate::ui::time::log_stamp(ms, now).unwrap_or_default()
 }

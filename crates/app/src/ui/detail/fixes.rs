@@ -14,9 +14,16 @@ use super::review::fallback_rows;
 use crate::state::AppState;
 use crate::ui::drafts;
 use crate::ui::textfield::use_push_back;
+use crate::ui::time::Stamp;
 
 #[component]
-pub(super) fn FixSelection(card_id: Uuid, verdicts: Vec<FixVerdict>, self_review: bool) -> Element {
+pub(super) fn FixSelection(
+    card_id: Uuid,
+    verdicts: Vec<FixVerdict>,
+    self_review: bool,
+    /// When the review / triage behind these verdicts finished, epoch millis.
+    at: i64,
+) -> Element {
     let state = use_context::<AppState>();
     // The user's working copy of the verdicts: checkbox state and edited text
     // live here, and the apply command sends it wholesale. A draft keyed on the
@@ -88,7 +95,10 @@ pub(super) fn FixSelection(card_id: Uuid, verdicts: Vec<FixVerdict>, self_review
     let rows_snapshot = edits.read().clone();
     rsx! {
         div { class: "section", "data-submit-scope": "1",
-            h3 { "{heading}" }
+            h3 {
+                "{heading}"
+                Stamp { ts: at, prefix: if self_review { "reviewed" } else { "triaged" } }
+            }
             for (i, v) in rows_snapshot.iter().enumerate() {
                 {
                     let cid = v.comment.id;
@@ -162,6 +172,8 @@ pub(super) fn FixSelection(card_id: Uuid, verdicts: Vec<FixVerdict>, self_review
                                     span { class: "{sev_class}", "{sev_label}" }
                                     span { class: "verdict-tag {vclass}", "{verdict_label}" }
                                     span { class: "path", "{path}" }
+                                    // When the reviewer posted it (PR comments only).
+                                    Stamp { ts: v.comment.created_at, prefix: "posted" }
                                 }
                                 if edit_rationale {
                                     label { class: "reply-label", "assessment — sent as the scope of this fix" }

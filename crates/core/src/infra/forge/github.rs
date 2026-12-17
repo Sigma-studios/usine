@@ -1204,6 +1204,10 @@ impl Forge for GhForge {
                     .unwrap_or("")
                     .to_string(),
                 review_body_of: None,
+                created_at: c
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .map_or(0, crate::domain::model::iso8601_millis),
             })
             .collect())
     }

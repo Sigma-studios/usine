@@ -19,6 +19,13 @@ pub fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// An RFC 3339 / ISO 8601 timestamp from a forge (`2026-08-21T13:58:00Z`,
+/// fractional seconds and offsets allowed) as epoch millis; `0` when it doesn't
+/// parse, which the UI reads as "unknown".
+pub fn iso8601_millis(s: &str) -> i64 {
+    crate::agent::usage::parse_iso8601_secs(s).map_or(0, |secs| secs * 1000)
+}
+
 /// A USD monetary amount, stored as a whole number of **cents**.
 ///
 /// A card's cost is accumulated across many runs and shown to the user rounded
@@ -389,14 +396,18 @@ pub enum ExchangeKind {
 }
 
 /// One completed Agent Chat exchange: what the user asked (or requested) and
-/// the agent's prose answer (or change recap). `asked_at` (millis, set when
-/// the answer lands) is the stable list key the panel renders with. `kind` is
-/// additive — rows written before change requests had one read as questions.
+/// the agent's prose answer (or change recap). `asked_at` (millis) is — despite
+/// its name — when the *answer* landed; it is the stable list key the panel
+/// renders with. `sent_at` is when the question (or change request) was sent,
+/// `0` for exchanges recorded before it was. `kind` is additive — rows written
+/// before change requests had one read as questions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QaExchange {
     pub question: String,
     pub answer: String,
     pub asked_at: i64,
+    #[serde(default)]
+    pub sent_at: i64,
     #[serde(default)]
     pub kind: ExchangeKind,
 }
@@ -706,6 +717,65 @@ impl CardState {
         matches!(self, CardState::Failed { .. })
     }
 
+    /// A state that wraps another one it returns to (see [`Self::effective`]).
+    pub fn is_wrapper(&self) -> bool {
+        matches!(
+            self,
+            CardState::Failed { .. } | CardState::Answering { .. } | CardState::Updating { .. }
+        )
+    }
+
+    /// Whether `self` and `other` are the same phase of the lifecycle: the
+    /// same variant down to the sub-state, ignoring payloads that get edited
+    /// in place (the fix picker's checkboxes, a failure's message) but not
+    /// the ones that mark a new step (a validation attempt, the question an
+    /// `Answering` run answers, the state a wrapper returns to).
+    pub fn same_phase(&self, other: &CardState) -> bool {
+        use std::mem::discriminant as d;
+        match (self, other) {
+            (CardState::Designing(a), CardState::Designing(b)) => d(a) == d(b),
+            (CardState::Investigating(a), CardState::Investigating(b))
+            | (CardState::Implementing(a), CardState::Implementing(b)) => d(a) == d(b),
+            (CardState::AwaitingReview(a), CardState::AwaitingReview(b)) => match (a, b) {
+                (ReviewSub::Validating { attempt: x }, ReviewSub::Validating { attempt: y })
+                | (
+                    ReviewSub::FixingValidation { attempt: x, .. },
+                    ReviewSub::FixingValidation { attempt: y, .. },
+                )
+                | (
+                    ReviewSub::ValidationFailed { attempt: x, .. },
+                    ReviewSub::ValidationFailed { attempt: y, .. },
+                ) => x == y,
+                _ => d(a) == d(b),
+            },
+            (CardState::PrReview(a), CardState::PrReview(b)) => d(a) == d(b),
+            (CardState::Failed { previous: a, .. }, CardState::Failed { previous: b, .. }) => {
+                a.same_phase(b)
+            }
+            (
+                CardState::Answering {
+                    previous: a,
+                    question: qa,
+                },
+                CardState::Answering {
+                    previous: b,
+                    question: qb,
+                },
+            ) => qa == qb && a.same_phase(b),
+            (
+                CardState::Updating {
+                    previous: a,
+                    sub: sa,
+                },
+                CardState::Updating {
+                    previous: b,
+                    sub: sb,
+                },
+            ) => d(sa) == d(sb) && a.same_phase(b),
+            (a, b) => d(a) == d(b),
+        }
+    }
+
     /// True while an agent run is actively executing (no user action possible).
     pub fn is_running(&self) -> bool {
         matches!(
@@ -843,6 +913,10 @@ pub struct ReviewComment {
     /// `#[serde(default)]` keeps older records loadable.
     #[serde(default)]
     pub review_body_of: Option<String>,
+    /// When the comment was posted on the forge, epoch millis; `0` when
+    /// unknown (synthetic items, older records).
+    #[serde(default)]
+    pub created_at: i64,
 }
 
 /// The agent's verdict on whether a review comment is worth fixing, plus the
@@ -1508,6 +1582,13 @@ pub struct ReviewTask {
     /// loadable.
     #[serde(default)]
     pub ready_at: Option<i64>,
+    /// When the latest review draft was produced (the task entered
+    /// `AwaitingValidation`), ms. `None` until a review run finishes.
+    #[serde(default)]
+    pub drafted_at: Option<i64>,
+    /// When the review was published to the forge, ms.
+    #[serde(default)]
+    pub published_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1544,6 +1625,8 @@ impl ReviewTask {
             last_session: None,
             cost: Cost::ZERO,
             ready_at: None,
+            drafted_at: None,
+            published_at: None,
             created_at: now,
             updated_at: now,
         }
@@ -1803,6 +1886,34 @@ pub struct Card {
     /// rewritten. `#[serde(default)]` loads older records as `Board`.
     #[serde(default)]
     pub origin: CardOrigin,
+    /// When the card's underlying state ([`CardState::effective`]) last
+    /// changed, epoch millis: a question run, a fault or an update wrapping it
+    /// leaves it alone, so a plan keeps its "drafted" time through a chat
+    /// question. Stamped by the store's card write path (see
+    /// [`Card::stamp_transition`]), so every transition is covered without
+    /// each call site minding it. `0` for records written before it existed
+    /// (the UI then shows no time).
+    #[serde(default)]
+    pub state_since: i64,
+    /// When the current wrapper state (`Answering`, `Failed`, `Updating`)
+    /// was entered or changed sub-state, epoch millis; `None` outside one.
+    #[serde(default)]
+    pub wrapped_since: Option<i64>,
+    /// When the card last went from not running to running (an agent run, a
+    /// validation…), epoch millis. Answering a mid-run question restarts the
+    /// run, so this is the earliest moment whose input the latest run's
+    /// output can have seen. An Agent Chat question run doesn't count: it
+    /// produces no plan or code. Stamped with `state_since`.
+    #[serde(default)]
+    pub run_started_at: Option<i64>,
+    /// When the plan was approved (the card left `AwaitingApproval` for
+    /// `Implementing`), epoch millis. Cleared on back-to-start.
+    #[serde(default)]
+    pub plan_approved_at: Option<i64>,
+    /// When the PR's status (CI, mergeability, reviews) was last fetched from
+    /// the forge by the background poll or a manual refresh, epoch millis.
+    #[serde(default)]
+    pub pr_polled_at: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1858,9 +1969,57 @@ impl Card {
             investigation_rounds: Vec::new(),
             scenario_script: None,
             origin: CardOrigin::Board,
+            state_since: now,
+            wrapped_since: None,
+            run_started_at: None,
+            plan_approved_at: None,
+            pr_polled_at: 0,
             created_at: now,
             updated_at: now,
         }
+    }
+
+    /// Stamp the time fields a write from `old` to `self` implies:
+    /// [`Self::state_since`] when the state changed, [`Self::run_started_at`]
+    /// when the card started running, and [`Self::plan_approved_at`] when a
+    /// plan awaiting approval went to implementation. `old` is `None` for a
+    /// first write, which only fills a missing `state_since` — a card copied
+    /// into a fresh database keeps its times. Called by the store on every
+    /// card write.
+    pub fn stamp_transition(&mut self, old: Option<&Card>, now: i64) {
+        let Some(old) = old else {
+            if self.state_since <= 0 {
+                self.state_since = now;
+            }
+            return;
+        };
+        if old.state.same_phase(&self.state) {
+            return;
+        }
+        if !old.state.effective().same_phase(self.state.effective()) {
+            self.state_since = now;
+        }
+        self.wrapped_since = self.state.is_wrapper().then_some(now);
+        if self.state.is_running()
+            && !old.state.is_running()
+            && !matches!(self.state, CardState::Answering { .. })
+        {
+            self.run_started_at = Some(now);
+        }
+        match (&old.state, &self.state) {
+            (
+                CardState::Designing(DesignSub::AwaitingApproval { .. }),
+                CardState::Implementing(_),
+            ) => self.plan_approved_at = Some(now),
+            (_, CardState::StartingBlock) => self.plan_approved_at = None,
+            _ => {}
+        }
+    }
+
+    /// When the card entered the state its status badge names: the wrapper
+    /// (question run, fault, update) when in one, else the underlying state.
+    pub fn status_since(&self) -> i64 {
+        self.wrapped_since.unwrap_or(self.state_since)
     }
 
     /// Set (or clear) the user's blocked marker and its message. A blank message
@@ -2133,6 +2292,162 @@ mod tests {
             serde_json::from_value::<Card>(v).unwrap().origin,
             CardOrigin::Mcp
         );
+    }
+
+    fn plan_card() -> Card {
+        let mut c = Card::new(Uuid::new_v4(), "t", "d", CardConfig::default());
+        c.state = CardState::Designing(DesignSub::AwaitingApproval { plan: "p".into() });
+        c.state_since = 100;
+        c.run_started_at = Some(50);
+        c
+    }
+
+    /// Step `card` to `state` the way the store does, at time `now`.
+    fn step(card: &Card, state: CardState, now: i64) -> Card {
+        let mut next = card.clone();
+        next.state = state;
+        next.stamp_transition(Some(card), now);
+        next
+    }
+
+    #[test]
+    fn state_since_moves_only_when_the_state_does() {
+        let card = plan_card();
+        // An in-place edit (same state) leaves it alone…
+        let same = step(&card, card.state.clone(), 200);
+        assert_eq!(same.state_since, 100);
+        // …as does a payload edit in the same phase (the picker's checkboxes).
+        let mut picking = card.clone();
+        picking.state = CardState::AwaitingReview(ReviewSub::SelectingFixes { verdicts: vec![] });
+        picking.state_since = 300;
+        let toggled = step(
+            &picking,
+            CardState::AwaitingReview(ReviewSub::SelectingFixes {
+                verdicts: vec![FixVerdict {
+                    comment: ReviewComment {
+                        id: 1,
+                        author: "a".into(),
+                        path: String::new(),
+                        line: None,
+                        body: String::new(),
+                        review_body_of: None,
+                        created_at: 0,
+                    },
+                    worth_fixing: true,
+                    severity: String::new(),
+                    rationale: String::new(),
+                    selected: false,
+                    reply: String::new(),
+                    instruction: String::new(),
+                }],
+            }),
+            400,
+        );
+        assert_eq!(toggled.state_since, 300);
+        // A real transition stamps it.
+        let back = step(&card, CardState::Designing(DesignSub::Running), 500);
+        assert_eq!(back.state_since, 500);
+    }
+
+    #[test]
+    fn run_started_at_is_set_only_when_a_run_starts() {
+        let card = plan_card();
+        let running = step(&card, CardState::Designing(DesignSub::Running), 200);
+        assert_eq!(running.run_started_at, Some(200));
+        // Running → parked keeps the start.
+        let parked = step(
+            &running,
+            CardState::Designing(DesignSub::AwaitingApproval { plan: "q".into() }),
+            300,
+        );
+        assert_eq!(parked.run_started_at, Some(200));
+        assert_eq!(parked.state_since, 300);
+    }
+
+    #[test]
+    fn answering_a_mid_run_question_restarts_the_run() {
+        let mut card = plan_card();
+        card.state = CardState::Designing(DesignSub::Intervention(Intervention {
+            request_id: "r".into(),
+            question: "which?".into(),
+            options: vec![],
+        }));
+        let resumed = step(&card, CardState::Designing(DesignSub::Running), 700);
+        assert_eq!(resumed.run_started_at, Some(700));
+    }
+
+    #[test]
+    fn a_chat_question_keeps_the_plan_times() {
+        let card = plan_card();
+        let asking = step(
+            &card,
+            CardState::Answering {
+                previous: Box::new(card.state.clone()),
+                question: "why?".into(),
+            },
+            200,
+        );
+        assert_eq!(asking.state_since, 100, "the plan is still the plan");
+        assert_eq!(asking.wrapped_since, Some(200));
+        assert_eq!(asking.status_since(), 200);
+        assert_eq!(
+            asking.run_started_at,
+            Some(50),
+            "a question run drafts nothing"
+        );
+        let answered = step(&asking, card.state.clone(), 300);
+        assert_eq!(answered.state_since, 100);
+        assert_eq!(answered.wrapped_since, None);
+        assert_eq!(answered.run_started_at, Some(50));
+    }
+
+    #[test]
+    fn approving_a_plan_stamps_it_and_back_to_start_clears_it() {
+        let card = plan_card();
+        let implementing = step(&card, CardState::Implementing(RunSub::Running), 200);
+        assert_eq!(implementing.plan_approved_at, Some(200));
+        let reset = step(&implementing, CardState::StartingBlock, 300);
+        assert_eq!(reset.plan_approved_at, None);
+    }
+
+    #[test]
+    fn a_first_write_keeps_a_card_s_own_state_since() {
+        let mut card = plan_card();
+        card.stamp_transition(None, 999);
+        assert_eq!(card.state_since, 100);
+        card.state_since = 0;
+        card.stamp_transition(None, 999);
+        assert_eq!(card.state_since, 999);
+    }
+
+    #[test]
+    fn a_card_without_the_time_fields_loads() {
+        let card = plan_card();
+        let mut v = serde_json::to_value(&card).unwrap();
+        for k in [
+            "state_since",
+            "wrapped_since",
+            "run_started_at",
+            "plan_approved_at",
+            "pr_polled_at",
+        ] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        let back: Card = serde_json::from_value(v).unwrap();
+        assert_eq!(back.state_since, 0);
+        assert_eq!(back.run_started_at, None);
+        assert_eq!(back.pr_polled_at, 0);
+    }
+
+    #[test]
+    fn forge_timestamps_parse_to_millis() {
+        assert_eq!(iso8601_millis("2026-08-21T13:58:00Z"), 1_787_320_680_000);
+        assert_eq!(
+            iso8601_millis("2026-08-21T13:58:00.1234567Z"),
+            1_787_320_680_000
+        );
+        assert_eq!(iso8601_millis(""), 0);
+        assert_eq!(iso8601_millis("garbage"), 0);
     }
 
     #[test]

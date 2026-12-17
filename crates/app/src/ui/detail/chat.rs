@@ -11,6 +11,7 @@ use super::edit::{attach_from_clipboard, paste_pending, AttachButton, Attachment
 use crate::state::AppState;
 use crate::ui::diffdialog::open_diff_dialog_at;
 use crate::ui::drafts;
+use crate::ui::time::Stamp;
 use crate::ui::widgets::ArtifactText;
 
 /// The one line above the box, at every gate that renders this section. It used
@@ -206,6 +207,7 @@ pub(super) fn ChatLog(card_id: Uuid) -> Element {
                             span { class: "badge kind qa-kind", "Update" }
                         }
                         "{summary_line(&ex.question)}"
+                        ExchangeStamp { sent_at: ex.sent_at, done_at: ex.asked_at, kind: ex.kind }
                     }
                     if ex.kind == ExchangeKind::Update {
                         // Titled after the base it merged; there is no request
@@ -244,6 +246,27 @@ pub(super) fn ChatLog(card_id: Uuid) -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+/// When an exchange was sent and answered: "asked 3 h ago · answered 2 h
+/// ago", both exact times on hover. Exchanges recorded before the send time
+/// was kept show only when they landed.
+#[component]
+fn ExchangeStamp(sent_at: i64, done_at: i64, kind: ExchangeKind) -> Element {
+    let (sent, done) = match kind {
+        ExchangeKind::Question => ("asked", "answered"),
+        ExchangeKind::Change => ("requested", "done"),
+        ExchangeKind::Update => ("started", "done"),
+    };
+    if sent_at > 0 {
+        rsx! {
+            Stamp { ts: sent_at, prefix: sent, inline: vec![(done.to_string(), done_at)] }
+        }
+    } else {
+        rsx! {
+            Stamp { ts: done_at, prefix: done }
         }
     }
 }

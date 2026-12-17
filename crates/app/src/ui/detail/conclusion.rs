@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::state::AppState;
 use crate::ui::drafts;
 use crate::ui::textfield::use_push_back;
+use crate::ui::time::Stamp;
 use crate::ui::widgets::{ArtifactTabs, ArtifactText};
 
 #[component]
@@ -16,6 +17,8 @@ pub(super) fn ConclusionPanel(
     card_id: Uuid,
     conclusion: String,
     rounds: Vec<InvestigationRound>,
+    /// When the conclusion landed, epoch millis.
+    at: i64,
 ) -> Element {
     let state = use_context::<AppState>();
     // The prose conclusion is the payload — it is what a follow-up quotes back
@@ -44,7 +47,10 @@ pub(super) fn ConclusionPanel(
 
     rsx! {
         div { class: "section",
-            h3 { "Conclusion" }
+            h3 {
+                "Conclusion"
+                Stamp { ts: at }
+            }
             ConclusionTabs { card_id, prose: prose.clone(), findings: findings.clone() }
             if findings_malformed {
                 div { class: "hint",
@@ -166,7 +172,10 @@ pub(super) fn EarlierRounds(card_id: Uuid, rounds: Vec<InvestigationRound>) -> E
                             };
                             let verdict = verdict.unwrap_or_default();
                             rsx! {
-                                summary { title: "{verdict}", "{label}" }
+                                summary {
+                                    span { title: "{verdict}", "{label}" }
+                                    Stamp { ts: round.at, prefix: "followed up" }
+                                }
                                 div { class: "round-body",
                                     ConclusionTabs { card_id, prose, findings }
                                 }

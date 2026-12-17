@@ -56,6 +56,7 @@ impl Forge for SimForge {
                 line: Some(12),
                 body: "Consider extracting this into a helper function.".into(),
                 review_body_of: None,
+                created_at: 0,
             },
             ReviewComment {
                 id: 2,
@@ -64,6 +65,7 @@ impl Forge for SimForge {
                 line: Some(48),
                 body: "Nit: typo in this comment.".into(),
                 review_body_of: None,
+                created_at: 0,
             },
             ReviewComment {
                 id: 3,
@@ -72,6 +74,7 @@ impl Forge for SimForge {
                 line: Some(5),
                 body: "This `unwrap()` could panic on malformed input.".into(),
                 review_body_of: None,
+                created_at: 0,
             },
         ])
     }

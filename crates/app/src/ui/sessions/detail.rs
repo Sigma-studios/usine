@@ -492,7 +492,7 @@ fn TurnTime(ts: i64, now: i64) -> Element {
         return rsx! {};
     };
     rsx! {
-        span { class: "turn-time", title: "{full}", "{short}" }
+        span { class: "stamp", title: "{full}", "{short}" }
     }
 }
 

@@ -2725,6 +2725,7 @@ mod tests {
                 line: Some(9),
                 body: "fix this".into(),
                 review_body_of: None,
+                created_at: 0,
             },
             worth_fixing: true,
             severity: "medium".into(),
@@ -2926,6 +2927,7 @@ mod tests {
             line: Some(1),
             body: "feedback".into(),
             review_body_of: None,
+            created_at: 0,
         }
     }
 
@@ -2939,6 +2941,7 @@ mod tests {
             line: Some(id),
             body: body.into(),
             review_body_of: None,
+            created_at: 0,
         };
         let comments = [
             mk(10, "reviewer", "This lock is held across an await."),

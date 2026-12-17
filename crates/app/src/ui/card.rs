@@ -267,7 +267,11 @@ pub fn CardView(card: Card) -> Element {
     } else {
         card.status_label()
     };
-    let status_title = card.status_label();
+    // The tooltip adds how long the card has sat in this state; the
+    // [`StatusBadge`] child reads the ticking clock, so a tick re-renders only
+    // the badge, not the whole card.
+    let status_label = card.status_label().to_string();
+    let status_since = card.status_since();
     let title = if card.title.trim().is_empty() {
         "Untitled".to_string()
     } else {
@@ -388,13 +392,13 @@ pub fn CardView(card: Card) -> Element {
                 if needs_answer {
                     span { class: "badge intervention", "needs answer" }
                 } else if externally_closed || validation_failed {
-                    span { class: "badge intervention", title: "{status_title}", "{status}" }
+                    StatusBadge { class: "badge intervention", label: status_label.clone(), since: status_since, text: status.to_string() }
                 } else if concluded {
-                    span { class: "badge concluded", title: "{status_title}", "{status}" }
+                    StatusBadge { class: "badge concluded", label: status_label.clone(), since: status_since, text: status.to_string() }
                 } else if nothing_to_do {
-                    span { class: "badge nothing", title: "{status_title}", "{status}" }
+                    StatusBadge { class: "badge nothing", label: status_label.clone(), since: status_since, text: status.to_string() }
                 } else {
-                    span { class: "badge status", title: "{status_title}", "{status}" }
+                    StatusBadge { class: "badge status", label: status_label.clone(), since: status_since, text: status.to_string() }
                 }
                 if let Some((number, url)) = pr_link {
                     a {
@@ -783,4 +787,25 @@ fn handoff_chips(handoff: &usine_core::Handoff) -> Vec<String> {
     .filter(|(n, _, _)| *n > 0)
     .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
     .collect()
+}
+
+/// A status badge's tooltip: "{label} · 3 h ago" and, on the next line, the
+/// exact time the state was entered. Just the label when that time is unknown.
+fn status_tooltip(label: &str, since: i64, now: i64) -> String {
+    if since <= 0 {
+        return label.to_string();
+    }
+    let ago = crate::ui::time::ago(since, now);
+    format!("{label} · {ago}\n{}", crate::ui::time::stamp_title(since))
+}
+
+/// A board status badge. Its own component so the relative part of the
+/// tooltip follows the app clock ([`crate::ui::time::NOW`]) without a tick
+/// re-rendering the whole card.
+#[component]
+fn StatusBadge(class: &'static str, label: String, since: i64, text: String) -> Element {
+    let title = status_tooltip(&label, since, crate::ui::time::NOW());
+    rsx! {
+        span { class: "{class}", title: "{title}", "{text}" }
+    }
 }

@@ -123,6 +123,7 @@ fn verdict(id: u64, body: &str, selected: bool) -> FixVerdict {
             path: "src/lib.rs".into(),
             line: Some(1),
             review_body_of: None,
+            created_at: 0,
         },
         worth_fixing: selected,
         severity: "medium".into(),

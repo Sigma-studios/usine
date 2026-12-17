@@ -1734,6 +1734,17 @@ fn seed_demo(store: &Store, settings: &AppSettings) -> usine_core::Result<()> {
         c.state = state;
         c
     };
+    // Spread the demo's moments over the past day or so, so the panel's
+    // "… ago" stamps read like a real board's.
+    let now = usine_core::now_millis();
+    let mins_ago = |m: i64| now - m * 60_000;
+    let dated = |mut c: Card, created: i64, run_started: i64, since: i64| {
+        c.created_at = mins_ago(created);
+        c.updated_at = mins_ago(since);
+        c.run_started_at = Some(mins_ago(run_started));
+        c.state_since = mins_ago(since);
+        c
+    };
 
     let mut awaiting = mk(
         "Speed up cold start",
@@ -1741,6 +1752,8 @@ fn seed_demo(store: &Store, settings: &AppSettings) -> usine_core::Result<()> {
         CardState::AwaitingReview(ReviewSub::ReadyForReview),
     );
     awaiting.branch = Some("usine/speed-up-cold-start".into());
+    let mut awaiting = dated(awaiting, 26 * 60, 140, 95);
+    awaiting.plan_approved_at = Some(mins_ago(140));
     // The hand-off a real implement run would have left at this gate.
     store.set_handoff(
         awaiting.id,
@@ -1789,6 +1802,8 @@ fn seed_demo(store: &Store, settings: &AppSettings) -> usine_core::Result<()> {
                  Worth pre-warming it in the background instead?"
                     .into(),
             ],
+            written_at: mins_ago(95),
+            revised_at: Some(mins_ago(30)),
             ..Default::default()
         },
     )?;
@@ -1812,6 +1827,8 @@ fn seed_demo(store: &Store, settings: &AppSettings) -> usine_core::Result<()> {
         CardState::ReadyToMerge,
     );
     ready.branch = Some("usine/bump-dependencies".into());
+    let mut ready = dated(ready, 3 * 24 * 60, 6 * 60, 40);
+    ready.pr_polled_at = mins_ago(2);
     ready.pr = Some(PrInfo {
         number: 17,
         url: "https://github.com/example/repo/pull/17".into(),
@@ -1909,6 +1926,7 @@ fn seed_demo(store: &Store, settings: &AppSettings) -> usine_core::Result<()> {
                 },
             ],
             malformed: false,
+            at: mins_ago(5 * 24 * 60),
         },
     )?;
 
@@ -1918,7 +1936,7 @@ fn seed_demo(store: &Store, settings: &AppSettings) -> usine_core::Result<()> {
             "Add a dark theme toggle to the settings screen.",
             CardState::StartingBlock,
         ),
-        mk(
+        dated(mk(
             "Refactor the auth module",
             "Split the monolithic auth module into smaller units.",
             CardState::Designing(DesignSub::AwaitingApproval {
@@ -1937,12 +1955,12 @@ fn seed_demo(store: &Store, settings: &AppSettings) -> usine_core::Result<()> {
                        \"risks\":[\"Sessions issued before the split keep the old claim shape.\"]}\n```"
                     .into(),
             }),
-        ),
-        mk(
+        ), 26 * 60, 180, 120),
+        dated(mk(
             "Fix flaky integration test",
             "Investigate and fix the intermittently failing test.",
             CardState::Implementing(RunSub::Running),
-        ),
+        ), 5 * 60, 12, 12),
         awaiting,
         ready,
         done,

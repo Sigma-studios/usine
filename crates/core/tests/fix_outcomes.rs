@@ -157,6 +157,7 @@ async fn a_fix_run_that_reports_nothing_clears_the_previous_checklist() {
     // A checklist from an earlier run, as the gate would be rendering it.
     let stale = FixReport {
         v: 1,
+        at: 0,
         items: vec![FixItem {
             id: 1,
             label: "the old finding".into(),

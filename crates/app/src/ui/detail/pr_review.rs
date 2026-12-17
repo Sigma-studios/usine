@@ -5,6 +5,7 @@ use dioxus::prelude::*;
 use usine_core::{Card, CardState, ExecutorCommand, PrReviewSub};
 
 use crate::state::AppState;
+use crate::ui::time::Stamp;
 use crate::ui::widgets::ArtifactText;
 use crate::ui::{request_confirm, ConfirmAction, ConfirmRequest};
 
@@ -75,6 +76,8 @@ pub(super) fn PrReviewPanel(card: Card) -> Element {
             if let Some(p) = card.pr.clone() {
                 super::PrLink { number: p.number, url: p.url, forge }
             }
+            // How current the reviews, comment counts and CI shown here are.
+            Stamp { ts: card.pr_polled_at, prefix: "status checked" }
             if is_draft {
                 div { class: "hint", "This PR is a draft — {host} won't merge it." }
                 button {
@@ -101,12 +104,14 @@ pub(super) fn PrReviewPanel(card: Card) -> Element {
                         // show it in full. Bot bodies can be long: the
                         // plan-box style pre-wraps and scrolls.
                         let body = r.body.trim().to_string();
+                        let submitted = usine_core::iso8601_millis(&r.submitted_at);
                         rsx! {
                             div { key: "{author}", class: "comment",
                                 div { class: "comment-main",
                                     div { class: "comment-head",
                                         div { class: "path", "{author}" }
                                         div { "{rstate}" }
+                                        Stamp { ts: submitted, prefix: "submitted" }
                                     }
                                     if !body.is_empty() {
                                         ArtifactText { text: body.clone() }

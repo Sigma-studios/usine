@@ -836,9 +836,16 @@ async fn finalize_run(
                 | Transition::UpdateDone
         ) && stored_handoff.as_ref().is_some_and(|h| !h.is_empty()));
     if revises_handoff {
-        if let Some(handoff) =
+        if let Some(mut handoff) =
             crate::agent::handoff::revise_handoff(stored_handoff.clone(), &result_text)
         {
+            let now = crate::now_millis();
+            // A revision with nothing stored before is the note's first write.
+            if handoff.written_at == 0 && stored_handoff.as_ref().is_none_or(|h| h.is_empty()) {
+                handoff.written_at = now;
+            } else {
+                handoff.revised_at = Some(now);
+            }
             let _ = store.set_handoff(card_id, &handoff);
             let _ = evt_tx.unbounded_send(ExecutorEvent::handoff_updated(card_id, handoff));
         } else if crate::agent::handoff::revision_block_malformed(&result_text) {
@@ -871,7 +878,10 @@ async fn finalize_run(
     // its recap already in hand. A run that emitted no block clears the field
     // rather than leaving the previous attempt's recap describing this one.
     if matches!(transition, Transition::AgentImplementDone) && !is_change_run {
-        let handoff = crate::agent::handoff::handoff_from_reply(&result_text);
+        let mut handoff = crate::agent::handoff::handoff_from_reply(&result_text);
+        if !handoff.is_empty() {
+            handoff.written_at = crate::now_millis();
+        }
         // Say so now rather than let the user find an empty review panel.
         // A garbled block isn't empty: the panel already flags it.
         if handoff.is_empty() {
@@ -899,7 +909,10 @@ async fn finalize_run(
         // An empty report clears the field: a later fix run that stashed nothing
         // (or reported nothing) must not leave the previous run's checklist
         // describing it.
-        let report = crate::agent::fixes::fix_report(items, &result_text);
+        let mut report = crate::agent::fixes::fix_report(items, &result_text);
+        if !report.is_empty() {
+            report.at = crate::now_millis();
+        }
         let _ = store.set_fix_report(card_id, &report);
         let _ = evt_tx.unbounded_send(ExecutorEvent::fix_report_updated(card_id, report));
     }

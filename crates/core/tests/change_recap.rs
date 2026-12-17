@@ -347,10 +347,16 @@ async fn a_change_that_revises_the_tests_replaces_only_the_checklist() {
             tests: original.tests.clone(),
             risks: original.risks.clone(),
             questions: original.questions.clone(),
+            revised_at: original.revised_at,
             ..revised.clone()
         },
         original,
         "summary and changes are the original hand-off's"
+    );
+    assert!(revised.revised_at.is_some(), "the revision is dated");
+    assert_eq!(
+        revised.written_at, original.written_at,
+        "…the first write isn't"
     );
     assert_eq!(store.get_handoff(card_id).unwrap(), Some(revised));
 }

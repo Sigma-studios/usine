@@ -10,6 +10,7 @@ use usine_core::{Card, CardState, ExecutorCommand, ReviewSub, MAX_VALIDATION_ATT
 
 use crate::state::AppState;
 use crate::ui::drafts;
+use crate::ui::time::Stamp;
 
 #[component]
 pub(super) fn PrCreateForm(card: Card) -> Element {
@@ -240,7 +241,10 @@ pub(super) fn PrCreateForm(card: Card) -> Element {
         // …and the parked exhausted-budget failure.
         if let Some((attempt, output)) = validation_failure {
             div { class: "section",
-                h3 { "Validation failed" }
+                h3 {
+                    "Validation failed"
+                    Stamp { ts: card.state_since }
+                }
                 div { class: "hint",
                     "The validate command still fails after {attempt} attempt(s). The output ends with:"
                 }

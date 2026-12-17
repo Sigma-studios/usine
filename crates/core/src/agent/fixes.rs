@@ -168,6 +168,10 @@ pub struct FixReport {
     /// The run emitted a `usine-fixes` block whose JSON didn't parse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub malformed: bool,
+    /// When the fix run's result was stored, epoch millis (`0` for older
+    /// records). Stamped by the executor.
+    #[serde(default)]
+    pub at: i64,
 }
 
 /// One line of the merge gate's checklist: what was asked, and what came back.
@@ -287,6 +291,7 @@ pub fn fix_report(items: Vec<FixItem>, text: &str) -> FixReport {
         items,
         outcomes: parse_fix_outcomes(text).unwrap_or_default(),
         malformed: fixes_block_malformed(text),
+        at: 0,
     }
 }
 

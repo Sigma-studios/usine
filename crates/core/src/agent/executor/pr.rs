@@ -253,6 +253,8 @@ impl Executor {
             mark_ci_in_flight(c, expects_ci);
             c.mergeable = Mergeable::Unknown;
             c.mergeable_stale_since = None;
+            // Nothing has been read from this PR yet.
+            c.pr_polled_at = 0;
             c.updated_at = now_millis();
             Ok(())
         })?;
@@ -405,6 +407,7 @@ impl Executor {
                 line: None,
                 body: r.body.clone(),
                 review_body_of: Some(r.body_key()),
+                created_at: crate::domain::model::iso8601_millis(&r.submitted_at),
             });
         }
 
@@ -888,16 +891,25 @@ impl Executor {
         let mergeable = settled_mergeable.unwrap_or(card.mergeable);
         let clear_stale = settled_mergeable.is_some_and(|m| m != Mergeable::Unknown)
             && card.mergeable_stale_since.is_some();
-        let card = if reviews != card.reviews
+        // The fetch ran unlocked: only write the PR fields when this read
+        // differs from the snapshot, so an unchanged read can't overwrite a
+        // concurrent write (a resolve push resetting `mergeable`/`checks`,
+        // Back to Start clearing the caches). `pr_polled_at` is always stamped:
+        // the panel's "checked … ago" reads it.
+        let changed = reviews != card.reviews
             || by_reviewer != card.reviewer_comment_count
             || total != card.comment_count
             || unanswered != card.unanswered_count
             || checks != card.checks
             || mergeable != card.mergeable
             || clear_awaited
-            || clear_stale
-        {
+            || clear_stale;
+        let card = {
             let updated = self.store.mutate_card(card_id, |c| {
+                c.pr_polled_at = now_millis();
+                if !changed {
+                    return Ok(());
+                }
                 c.reviews = reviews;
                 c.reviewer_comment_count = by_reviewer;
                 c.comment_count = total;
@@ -916,8 +928,6 @@ impl Executor {
                 .evt_tx
                 .unbounded_send(ExecutorEvent::updated(updated.clone()));
             updated
-        } else {
-            card
         };
         // Same auto-advance the poll does, so ↻ carries an approved-and-clear
         // card to the merge gate now instead of on the next tick.

@@ -1462,17 +1462,17 @@ button.change-path.link:hover { color: var(--accent); text-decoration: underline
 .turn-question { background: var(--amber-wash); border: 1px solid var(--amber-border); }
 .turn-error { background: var(--red-wash); color: var(--red); font-size: 12px; }
 .turn-interrupted { align-self: stretch; margin: 0 12px; padding: 6px 10px; color: var(--muted); font-size: 12px; }
-.turn-time {
+/* A turn's stamp: its own line under the bubble, or inline after a label. */
+[class*="turn-"] .stamp {
   display: block; margin-top: 4px; font-size: 10.5px; font-weight: 400;
-  color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap;
 }
-.turn-user .turn-time { text-align: right; }
-.turn-label .turn-time, .turn-interrupted .turn-time,
-.turn-notice summary .turn-time, .turn-error .turn-time {
+.turn-user .stamp { text-align: right; }
+.turn-label .stamp, .turn-interrupted .stamp,
+.turn-notice summary .stamp, .turn-error .stamp {
   display: inline; margin: 0 0 0 6px;
 }
-.turn-label .turn-time::before, .turn-interrupted .turn-time::before,
-.turn-notice summary .turn-time::before { content: "· "; }
+.turn-label .stamp::before, .turn-interrupted .stamp::before,
+.turn-notice summary .stamp::before { content: "· "; }
 .stop-btn { display: inline-flex; align-items: center; gap: 6px; }
 .stop-btn svg { width: 12px; height: 12px; }
 .session-empty { padding: 24px 12px; text-align: center; color: var(--muted); font-size: 12px; }
@@ -1578,3 +1578,15 @@ button.change-path.link:hover { color: var(--accent); text-decoration: underline
 .queued-row { display: flex; align-items: flex-start; gap: 8px; }
 .queued-body { flex: 1; min-width: 0; }
 .folder-suggestions-label { margin-top: 10px; }
+
+/* When something happened: relative label, exact time on hover. */
+.stamp {
+  color: var(--muted); font-size: 11px; font-weight: 400; cursor: help;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+/* A stamp under a section heading. */
+.section-stamp { display: block; margin: -4px 0 8px; }
+h3 .stamp, summary .stamp { margin-left: 8px; }
+.card-times { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 2px; }
+.chat-stamp { display: block; margin-top: 2px; }
+.log-time { cursor: help; }

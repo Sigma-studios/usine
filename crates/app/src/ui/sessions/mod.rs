@@ -48,48 +48,7 @@ pub(crate) fn shorten_home(path: &Path, home: Option<&Path>) -> String {
     path.display().to_string()
 }
 
-/// A short relative time ("just now", "5 min ago", "3 h ago", "2 d ago").
-pub(crate) fn ago(ts: i64, now: i64) -> String {
-    let secs = (now - ts).max(0) / 1000;
-    match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86_399 => format!("{} h ago", secs / 3600),
-        _ => format!("{} d ago", secs / 86_400),
-    }
-}
-
-/// A turn's stamp, shorter the more recent it is: "14:32", "Yesterday 14:32",
-/// "Mon 14:32", "Dec 3, 14:32", "Dec 3 2025, 14:32". A future time (clock
-/// skew) reads as today.
-fn stamp_label(at: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
-    use chrono::Datelike;
-    let days = (now.date() - at.date()).num_days();
-    let fmt = if days <= 0 {
-        "%H:%M"
-    } else if days == 1 {
-        "Yesterday %H:%M"
-    } else if days < 7 {
-        "%a %H:%M"
-    } else if at.date().year() == now.date().year() {
-        "%b %-d, %H:%M"
-    } else {
-        "%b %-d %Y, %H:%M"
-    };
-    at.format(fmt).to_string()
-}
-
-/// A turn's local-time stamp (see `stamp_label`) and its full form for the
-/// tooltip; `None` when `ts` isn't a valid time.
-pub(crate) fn turn_stamp(ts: i64, now: i64) -> Option<(String, String)> {
-    use chrono::TimeZone;
-    let at = chrono::Local.timestamp_millis_opt(ts).single()?;
-    let now = chrono::Local.timestamp_millis_opt(now).single()?;
-    Some((
-        stamp_label(at.naive_local(), now.naive_local()),
-        at.format("%a %b %-d %Y, %H:%M:%S").to_string(),
-    ))
-}
+pub(crate) use crate::ui::time::{ago, turn_stamp};
 
 /// The list/sidebar dot for one session, in the sidebar's four-state scheme.
 pub(crate) fn session_dot(s: &Session) -> &'static str {
@@ -343,30 +302,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stamps_shorten_with_recency() {
-        use chrono::NaiveDate;
-        let at = |y, m, d, h, mi| {
-            NaiveDate::from_ymd_opt(y, m, d)
-                .unwrap()
-                .and_hms_opt(h, mi, 0)
-                .unwrap()
-        };
-        // Tuesday, Dec 15 2026.
-        let now = at(2026, 12, 15, 10, 0);
-        assert_eq!(stamp_label(at(2026, 12, 15, 0, 5), now), "00:05");
-        assert_eq!(stamp_label(at(2026, 12, 14, 23, 59), now), "Yesterday 23:59");
-        assert_eq!(stamp_label(at(2026, 12, 9, 8, 3), now), "Wed 08:03");
-        assert_eq!(stamp_label(at(2026, 12, 8, 14, 32), now), "Dec 8, 14:32");
-        assert_eq!(stamp_label(at(2025, 12, 31, 14, 32), now), "Dec 31 2025, 14:32");
-        // Clock skew: a turn from the future reads as today.
-        assert_eq!(stamp_label(at(2026, 12, 16, 9, 0), now), "09:00");
-        // Across New Year: yesterday still says so.
-        let jan = at(2027, 1, 1, 9, 0);
-        assert_eq!(stamp_label(at(2026, 12, 31, 22, 0), jan), "Yesterday 22:00");
-        assert_eq!(stamp_label(at(2026, 12, 20, 22, 0), jan), "Dec 20 2026, 22:00");
-    }
-
-    #[test]
     fn tilde_expands_only_at_the_start() {
         let home = Path::new("/Users/me");
         assert_eq!(expand_tilde("~", Some(home)), PathBuf::from("/Users/me"));
@@ -384,14 +319,6 @@ mod tests {
         assert_eq!(shorten_home(Path::new("/Users/me/p"), Some(home)), "~/p");
         assert_eq!(shorten_home(Path::new("/Users/me"), Some(home)), "~");
         assert_eq!(shorten_home(Path::new("/tmp"), Some(home)), "/tmp");
-    }
-
-    #[test]
-    fn relative_times() {
-        assert_eq!(ago(0, 30_000), "just now");
-        assert_eq!(ago(0, 5 * 60_000), "5 min ago");
-        assert_eq!(ago(0, 3 * 3_600_000), "3 h ago");
-        assert_eq!(ago(0, 49 * 3_600_000), "2 d ago");
     }
 
     #[test]

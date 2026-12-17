@@ -252,6 +252,7 @@ fn verdict(id: u64, selected: bool) -> FixVerdict {
             path: String::new(),
             line: None,
             review_body_of: None,
+            created_at: 0,
         },
         worth_fixing: selected,
         severity: "low".into(),

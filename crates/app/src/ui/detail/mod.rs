@@ -14,6 +14,7 @@ use super::confirm::{request_confirm, ConfirmAction, ConfirmRequest};
 use super::diffdialog::{open_diff_dialog, open_diff_dialog_at};
 use super::icons::IconDiff;
 use crate::state::{AppState, BoardMode, SelectedView};
+use crate::ui::time::Stamp;
 use crate::ui::widgets::{provider_value, same_path, ArtifactTabs, ArtifactText};
 use crate::ui::{Panel, PanelResizer};
 
@@ -216,6 +217,13 @@ fn CardDetail() -> Element {
                                 span { class: "badge cost", "{cost}" }
                             }
                         }
+                        div { class: "card-times",
+                            Stamp { ts: card.created_at, prefix: "Created" }
+                            Stamp { ts: card.updated_at, prefix: "updated" }
+                            if let Some(at) = card.plan_approved_at {
+                                Stamp { ts: at, prefix: "plan approved" }
+                            }
+                        }
                         // The reason left when marking the card blocked, in full
                         // (the board card clamps it).
                         if let Some(note) = blocked_note {
@@ -227,6 +235,7 @@ fn CardDetail() -> Element {
                             div { class: "row",
                                 span { class: "spinner" }
                                 span { "The agent is answering: {q}" }
+                                Stamp { ts: card.wrapped_since.unwrap_or(0), prefix: "asked" }
                             }
                             button {
                                 class: "btn subtle",
@@ -237,7 +246,11 @@ fn CardDetail() -> Element {
                     }
                     if let Some(msg) = fail_display {
                         div { class: "detail-banner danger",
-                            div { "{msg}" }
+                            div {
+                                "{msg}"
+                                " "
+                                Stamp { ts: card.wrapped_since.unwrap_or(0) }
+                            }
                             button {
                                 class: "btn",
                                 onclick: move |_| state.send(ExecutorCommand::Retry { card_id: id }),
@@ -302,6 +315,7 @@ fn CardDetail() -> Element {
                                 card_id: id,
                                 question: iv.question.clone(),
                                 options: iv.options.clone(),
+                                asked_at: card.wrapped_since,
                             }
                             button {
                                 class: "btn subtle",
@@ -522,7 +536,10 @@ fn CardPanel(card: Card) -> Element {
             _ => None,
         } {
             div { class: "section",
-                div { class: "hint", "The agent is {phase}…" }
+                div { class: "hint",
+                    "The agent is {phase}… "
+                    Stamp { ts: card.run_started_at.unwrap_or(0), prefix: "started" }
+                }
                 button {
                     class: "btn subtle",
                     onclick: move |_| request_confirm(ConfirmRequest {
@@ -584,6 +601,7 @@ fn CardPanel(card: Card) -> Element {
                 card_id: id,
                 question: iv.question.clone(),
                 options: iv.options.clone(),
+                asked_at: card.state_since,
             }
         }
 
@@ -597,7 +615,12 @@ fn CardPanel(card: Card) -> Element {
             // Stable anchors for the board buttons that only open the card:
             // they scroll here rather than looking like they did nothing.
             div { class: "section-group", id: "plan-approval",
-                PlanApproval { card_id: id, plan: plan.clone() }
+                PlanApproval {
+                    card_id: id,
+                    plan: plan.clone(),
+                    drafted_at: card.state_since,
+                    run_started_at: card.run_started_at.unwrap_or(0),
+                }
             }
         }
 
@@ -607,6 +630,7 @@ fn CardPanel(card: Card) -> Element {
                     card_id: id,
                     conclusion: conclusion.clone(),
                     rounds: card.investigation_rounds.clone(),
+                    at: card.state_since,
                 }
             }
         }
@@ -618,6 +642,7 @@ fn CardPanel(card: Card) -> Element {
                     phase: *phase,
                     kind: *kind,
                     explanation: explanation.clone(),
+                    at: card.state_since,
                 }
             }
         }
@@ -634,13 +659,13 @@ fn CardPanel(card: Card) -> Element {
 
         if let CardState::PrReview(PrReviewSub::SelectingFixes { verdicts }) = st {
             div { class: "section-group", id: "fix-selection",
-                FixSelection { card_id: id, verdicts: verdicts.clone(), self_review: false }
+                FixSelection { card_id: id, verdicts: verdicts.clone(), self_review: false, at: card.state_since }
             }
         }
 
         if let CardState::AwaitingReview(ReviewSub::SelectingFixes { verdicts }) = st {
             div { class: "section-group", id: "fix-selection",
-                FixSelection { card_id: id, verdicts: verdicts.clone(), self_review: true }
+                FixSelection { card_id: id, verdicts: verdicts.clone(), self_review: true, at: card.state_since }
             }
         }
 
@@ -686,6 +711,8 @@ fn CardPanel(card: Card) -> Element {
                 if let Some(p) = card.pr.clone() {
                     PrLink { number: p.number, url: p.url, forge }
                 }
+                // How current the CI / mergeability / comment info below is.
+                Stamp { ts: card.pr_polled_at, prefix: "PR status checked" }
                 FixOutcomes { card_id: id }
                 if let Some(recap) = recap.clone() {
                     div { class: "hint", "Fixes recap" }
@@ -915,6 +942,8 @@ pub(crate) fn InterventionPanel(
     /// Where the answer goes; a card's `Answer` command when unset. The
     /// sessions panel routes it to its own command.
     on_answer: Option<EventHandler<String>>,
+    /// When the agent asked, epoch millis; no stamp when unset.
+    asked_at: Option<i64>,
 ) -> Element {
     let state = use_context::<AppState>();
     // Both fields are drafts keyed by the question they answer: the half-typed
@@ -943,7 +972,10 @@ pub(crate) fn InterventionPanel(
 
     rsx! {
         div { class: "section", "data-submit-scope": "1",
-            h3 { "Needs your input" }
+            h3 {
+                "Needs your input"
+                Stamp { ts: asked_at.unwrap_or(0), prefix: "asked" }
+            }
             div { class: "{qcls}",
                 ArtifactText { text: question.clone(), bare: true }
                 div { class: "option-row",
@@ -1047,7 +1079,18 @@ pub(super) fn HandoffPanel(card_id: Uuid, handoff: Handoff) -> Element {
 
     rsx! {
         div { class: "section",
-            h3 { "What was done" }
+            h3 {
+                "What was done"
+                Stamp {
+                    ts: handoff.revised_at.unwrap_or(handoff.written_at),
+                    prefix: if handoff.revised_at.is_some() { "revised" } else { "written" },
+                    extra: if handoff.revised_at.is_some() {
+                        vec![("written".to_string(), handoff.written_at)]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            }
             if handoff.malformed {
                 div { class: "hint",
                     "The run attached a hand-off block that wasn't valid JSON, so it was dropped. \
@@ -1339,10 +1382,11 @@ pub(super) fn FixOutcomes(card_id: Uuid) -> Element {
     rsx! {
         div { class: "hint",
             if asked > 0 {
-                "Fixes asked for — {addressed} of {asked} reported addressed"
+                "Fixes asked for — {addressed} of {asked} reported addressed "
             } else {
-                "The run reported outcomes for findings that weren't picked"
+                "The run reported outcomes for findings that weren't picked "
             }
+            Stamp { ts: report.at, prefix: "fix run finished" }
         }
         if report.malformed {
             div { class: "hint",
