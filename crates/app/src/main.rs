@@ -89,6 +89,10 @@ fn main() {
         )
         .try_init();
 
+    // Before the window (and any thread) exists — see the function.
+    #[cfg(target_os = "linux")]
+    disable_webkit_dmabuf_on_wayland();
+
     use dioxus::desktop::{Config, WindowBuilder};
     let mut window = WindowBuilder::new().with_title(app_display_name());
     if let Some(icon) = load_window_icon() {
@@ -106,7 +110,10 @@ fn main() {
     // CloseRequested handler in `App`.
     let cfg = Config::new()
         .with_window(window)
-        .with_close_behaviour(dioxus::desktop::WindowCloseBehaviour::WindowStays);
+        .with_close_behaviour(dioxus::desktop::WindowCloseBehaviour::WindowStays)
+        // Its GDK_BACKEND=x11 leaks into every child; we set the WebKit half
+        // ourselves — see `disable_webkit_dmabuf_on_wayland`.
+        .with_disable_dma_buf_on_wayland(false);
     // Dioxus builds a default "Window / Edit" menu bar for every platform. On
     // macOS that lives in the system menu bar and carries the standard
     // Cmd+C/V/Q shortcuts, so it stays — as our copy, whose Quit goes through
@@ -375,6 +382,20 @@ pub(crate) fn spawn_detached(
 
 #[cfg(not(unix))]
 fn detach_from_terminal() {}
+
+/// What dioxus-desktop's `disable_dma_buf_on_wayland` does, minus its
+/// `GDK_BACKEND=x11`. Dioxus sets that after GTK has started, so it never moved
+/// our own window to X11 — it only leaked into children: previews of Usine
+/// itself (and any GUI an agent launched) opened under XWayland, where the
+/// compositor applies no HiDPI scaling, so their UI came out tiny.
+#[cfg(target_os = "linux")]
+fn disable_webkit_dmabuf_on_wayland() {
+    if std::path::Path::new("/dev/dri").exists()
+        && std::env::var("XDG_SESSION_TYPE").unwrap_or_default() == "wayland"
+    {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+}
 
 /// Whether GTK will open its windows on Wayland: GDK_BACKEND unset or
 /// naming wayland first, and a Wayland display to open.
