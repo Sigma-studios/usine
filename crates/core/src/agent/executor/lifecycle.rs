@@ -1564,8 +1564,9 @@ impl Executor {
         }
     }
 
-    /// Append a clarifying exchange to the card's restart log (best-effort; the
-    /// log only feeds the optional "back to start" fold, so a failure is benign).
+    /// Append a clarifying exchange to the card's restart log (best-effort: the
+    /// log is context — handed to later change, question, review and triage
+    /// runs and folded in by "back to start" — so a failure is benign).
     pub(super) fn record_qa(&self, card_id: Uuid, entry: String) {
         let _ = self.store.mutate_card(card_id, |c| {
             c.qa_log.push(entry.clone());
@@ -1660,7 +1661,7 @@ impl Executor {
                 ));
                 return Ok(());
             };
-            let extra = question_extra(&stage, plan.as_deref(), &question);
+            let extra = question_extra(&stage, plan.as_deref(), &card.qa_log, &question);
             let resume = if cut_off { resume } else { None };
             return self
                 .launch(card, RunMode::Question, with_note(Some(extra)), resume)
@@ -1723,11 +1724,17 @@ impl Executor {
                 let plan = self.store.get_plan(card_id).unwrap_or(None);
                 Some(
                     match self.store.get_pending_change(card_id).unwrap_or(None) {
-                        Some(fb) => format!(
-                            "{}\n\n{}",
-                            revise_extra(plan.as_deref(), &fb),
-                            resume_extra(None)
-                        ),
+                        Some(fb) => {
+                            // `revise` already logged this request; keep it out
+                            // of the "earlier exchanges" it is restated after.
+                            let current = format!("Requested change: {}", fb.trim());
+                            let prior = prior_exchanges_excluding(&card.qa_log, Some(&current));
+                            format!(
+                                "{}\n\n{}",
+                                revise_extra(plan.as_deref(), &prior, &fb),
+                                resume_extra(None)
+                            )
+                        }
                         None => resume_extra(plan.as_deref()),
                     },
                 )

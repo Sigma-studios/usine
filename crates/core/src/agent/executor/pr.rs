@@ -683,11 +683,15 @@ impl Executor {
     /// worktree to apply the reviewer's requested changes. The run is
     /// self-contained (plan + worktree note + the change request) so it stands on
     /// its own without relying on session resume — the worktree already holds the
-    /// prior implementation for the agent to build on.
+    /// prior implementation for the agent to build on. The card's earlier
+    /// exchanges (answered questions, earlier change requests) ride along so a
+    /// request can build on them; the extra is built before this request is
+    /// logged, so it never lists itself as an earlier exchange.
     pub(super) async fn revise(&self, card_id: Uuid, feedback: String) -> Result<()> {
-        self.record_qa(card_id, format!("Requested change: {}", feedback.trim()));
+        let prior = self.store.get_card(card_id)?.qa_log;
         let plan = self.store.get_plan(card_id).unwrap_or(None);
-        let extra = revise_extra(plan.as_deref(), &feedback);
+        let extra = revise_extra(plan.as_deref(), &prior, &feedback);
+        self.record_qa(card_id, format!("Requested change: {}", feedback.trim()));
         let card = self.apply(card_id, Transition::RequestChanges)?;
         // Mark this as a change run only once it is really happening (the same
         // order `ask_question` uses): `launch` asks for a change recap instead
@@ -703,7 +707,8 @@ impl Executor {
     /// and runs a strictly read-only [`RunMode::Question`] turn;
     /// `finalize_question` (see `actor.rs`) unwraps the card back where it
     /// started and records the prose answer. Self-contained like `revise` — no
-    /// session resume.
+    /// session resume — and, like it, handed the card's earlier exchanges so a
+    /// follow-up question can refer to an earlier answer or change.
     pub(super) async fn ask_question(&self, card_id: Uuid, question: String) -> Result<()> {
         let question = question.trim().to_string();
         let card = self.store.get_card(card_id)?;
@@ -726,7 +731,7 @@ impl Executor {
             // cleanup — `launch` reads a fresh `<base>` scratch tree instead.
             self.ensure_branch_worktree(card_id).await?;
         }
-        let extra = question_extra(&stage, plan.as_deref(), &question);
+        let extra = question_extra(&stage, plan.as_deref(), &card.qa_log, &question);
         let card = self.apply(
             card_id,
             Transition::AskQuestion {
@@ -1014,14 +1019,13 @@ impl Executor {
         card_id: Uuid,
         feedback: String,
     ) -> Result<()> {
-        // Keep the request so a later "back to start" folds it into the prompt,
-        // matching the pre-PR `revise`/`apply_fixes` paths.
+        // Hand the agent the card's earlier exchanges, built before this
+        // request is logged so it isn't listed as one of them.
+        let prior = self.store.get_card(card_id)?.qa_log;
+        let extra = post_pr_change_extra(&prior, &feedback);
+        // Keep the request so later change/question runs (and a "back to
+        // start") see it, matching the pre-PR `revise`/`apply_fixes` paths.
         self.record_qa(card_id, format!("Requested change: {}", feedback.trim()));
-        let extra = format!(
-            "A follow-up change was requested on this pull request. Update the changes in \
-             this branch accordingly:\n\n{}",
-            feedback.trim()
-        );
         // Isolate the fix before entering the running state (a failure here leaves
         // the card recoverable in its current state — ReadyToMerge or the PR gate).
         self.ensure_branch_worktree(card_id).await?;

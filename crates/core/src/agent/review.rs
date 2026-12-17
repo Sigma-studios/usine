@@ -93,7 +93,8 @@ it as a deviation, a missing requirement, or an issue. Review the code on its ow
 /// whose only statement of intent is `card.description`. Without this, a mid-flight
 /// adjustment the user asked for ("use a channel, not a mutex") is indistinguishable
 /// from the agent quietly ignoring the spec, and gets reported as a finding.
-/// Write runs don't need it — they're handed the plan and the feedback directly.
+/// Change and question runs don't use this block — their own extras hand them the
+/// plan and the earlier exchanges directly (see `revise_extra` / `question_extra`).
 ///
 /// Returns an empty string when there's nothing to say, so callers can skip the
 /// block entirely.

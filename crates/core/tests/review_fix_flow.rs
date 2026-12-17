@@ -524,6 +524,16 @@ async fn a_rejected_push_keeps_the_fix_and_retries_in_place() {
         "the commits stay in the checkout"
     );
 
+    // The failed push's handler emits `Failed` before it returns and releases
+    // the review's in-flight claim; a retry sent inside that window is dropped
+    // as a duplicate click (the UI keeps the button disabled until the
+    // release). Wait for the release, as a user would.
+    wait_for(&mut h.rx, |e| match e.kind {
+        ExecutorEventKind::CardBusy { busy: false } if e.card_id == review_id => Some(()),
+        _ => None,
+    })
+    .await;
+
     // The obstacle clears; the same command lands the fix.
     h.git.push_fails.store(false, Ordering::SeqCst);
     h.handle.send(ExecutorCommand::PushReviewFix { review_id });

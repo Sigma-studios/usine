@@ -1675,22 +1675,66 @@ fn resume_extra(plan: Option<&str>) -> String {
     s
 }
 
+/// Header for the earlier-exchanges block of a change run (pre- and post-PR).
+/// The log mixes questions, plan feedback, follow-ups and change requests, and
+/// a change request is logged when its run STARTS — a stopped run discards its
+/// edits but keeps the entry — so the agent is told to check the worktree for
+/// what actually landed rather than assume every listed request is applied.
+const CHANGE_HISTORY_HEADER: &str = "Earlier exchanges on this card (questions and answers, \
+     feedback, change requests and fixes), for context only. A change request listed here was \
+     asked for but may not have landed — a run can be stopped before its edits are kept — so \
+     check the worktree (its commits and current diff) for what is actually there instead of \
+     assuming. Don't redo work that is already in place. Where an earlier entry conflicts with \
+     the new request below, the new request wins:";
+
+/// Header for the earlier-exchanges block of an Agent Chat question run.
+const QUESTION_HISTORY_HEADER: &str =
+    "Earlier exchanges on this card — the question may refer to them:";
+
 /// Extra prompt for a revision requested from "awaiting review": the approved
-/// plan (for context) plus the changes to apply on top of the already-
-/// implemented worktree.
-fn revise_extra(plan: Option<&str>, feedback: &str) -> String {
+/// plan (for context), the card's earlier exchanges (answered questions and
+/// earlier change requests — `prior_qa` must NOT include the current request),
+/// plus the changes to apply on top of the already-implemented worktree.
+fn revise_extra(plan: Option<&str>, prior_qa: &[String], feedback: &str) -> String {
     let mut s = String::new();
     if let Some(plan) = plan {
         s.push_str("Approved plan:\n");
         s.push_str(plan);
         s.push_str("\n\n");
     }
+    push_prior_exchanges(&mut s, prior_qa, CHANGE_HISTORY_HEADER);
     s.push_str(
         "The implementation in this worktree is already complete, but the following changes were \
          requested. Review the current changes and update them accordingly:\n\n",
     );
     s.push_str(feedback);
     s
+}
+
+/// Extra prompt for a change requested once the card's PR is open: the card's
+/// earlier exchanges (`prior_qa`, excluding this request) plus the request.
+fn post_pr_change_extra(prior_qa: &[String], feedback: &str) -> String {
+    let mut s = String::new();
+    push_prior_exchanges(&mut s, prior_qa, CHANGE_HISTORY_HEADER);
+    s.push_str(
+        "A follow-up change was requested on this pull request. Update the changes in this \
+         branch accordingly:\n\n",
+    );
+    s.push_str(feedback.trim());
+    s
+}
+
+/// The card's restart log minus the LAST entry equal to `current` — for a
+/// retried run whose own request was already recorded when it first launched,
+/// so it isn't listed back to the agent as an "earlier" exchange.
+fn prior_exchanges_excluding(qa_log: &[String], current: Option<&str>) -> Vec<String> {
+    let mut out = qa_log.to_vec();
+    if let Some(current) = current {
+        if let Some(i) = out.iter().rposition(|e| e == current) {
+            out.remove(i);
+        }
+    }
+    out
 }
 
 /// Extra prompt for overruling a "no work needed" verdict: what the earlier
@@ -1720,6 +1764,17 @@ pub(super) fn proceed_extra(explanation: &str, prior_qa: &[String], note: &str) 
 /// [`reconsider_extra`]: every restart-log entry as one bullet (multi-line
 /// entries indented), or nothing when the log is empty.
 fn push_prior_rounds(s: &mut String, prior_qa: &[String]) {
+    push_prior_exchanges(
+        s,
+        prior_qa,
+        "Earlier exchanges on this task — what the user said there still stands:",
+    );
+}
+
+/// Push `header` and every non-blank restart-log entry as one bullet
+/// (continuation lines indented so a multi-line entry stays one bullet),
+/// followed by a blank line. Pushes nothing when there are no entries.
+fn push_prior_exchanges(s: &mut String, prior_qa: &[String], header: &str) {
     let prior: Vec<&str> = prior_qa
         .iter()
         .map(|e| e.trim())
@@ -1728,9 +1783,9 @@ fn push_prior_rounds(s: &mut String, prior_qa: &[String]) {
     if prior.is_empty() {
         return;
     }
-    s.push_str("Earlier exchanges on this task — what the user said there still stands:\n");
+    s.push_str(header);
+    s.push('\n');
     for e in prior {
-        // Indent continuation lines so a multi-line entry stays one bullet.
         s.push_str("- ");
         s.push_str(&e.replace('\n', "\n  "));
         s.push('\n');
@@ -1947,10 +2002,12 @@ fn finished_stage(card: &Card, state: &CardState, base: &str) -> String {
 }
 
 /// Extra prompt for an Agent Chat question: where the work currently sits, the
-/// plan when one exists, the user's question, and the read-only contract. The
-/// run is a fresh conversation, so the stage sentence anchors what "this work"
-/// means before the agent starts reading.
-fn question_extra(stage: &str, plan: Option<&str>, question: &str) -> String {
+/// plan when one exists, the card's earlier exchanges (answered questions and
+/// change requests), the user's question, and the read-only contract. The run
+/// is a fresh conversation, so the stage sentence anchors what "this work"
+/// means before the agent starts reading, and the history lets a follow-up
+/// question refer to an earlier answer or change.
+fn question_extra(stage: &str, plan: Option<&str>, prior_qa: &[String], question: &str) -> String {
     let mut s = String::new();
     s.push_str(stage);
     s.push_str("\n\n");
@@ -1962,6 +2019,7 @@ fn question_extra(stage: &str, plan: Option<&str>, question: &str) -> String {
             s.push_str("\n\n");
         }
     }
+    push_prior_exchanges(&mut s, prior_qa, QUESTION_HISTORY_HEADER);
     s.push_str("The user has a question about this work — answer it, do not change anything:\n\n");
     s.push_str(question);
     s.push_str(
@@ -2494,8 +2552,70 @@ mod tests {
 
     #[test]
     fn question_extra_asks_for_a_tldr_on_long_answers() {
-        let extra = question_extra("Stage.", None, "Why is the sky blue?");
+        let extra = question_extra("Stage.", None, &[], "Why is the sky blue?");
         assert!(extra.contains("TL;DR"));
+    }
+
+    #[test]
+    fn revise_extra_without_history_has_no_history_block() {
+        let extra = revise_extra(Some("The plan."), &[], "Rename it.");
+        assert!(!extra.contains("Earlier exchanges"), "{extra}");
+        assert!(extra.contains("Approved plan:\nThe plan."));
+        assert!(extra.ends_with("Rename it."));
+    }
+
+    #[test]
+    fn revise_extra_lists_earlier_exchanges_before_the_new_request() {
+        let log = vec![
+            "Requested change: use a mutex".to_string(),
+            "Q: why a mutex?\nA: contention is low".to_string(),
+            "   ".to_string(),
+        ];
+        let extra = revise_extra(Some("The plan."), &log, "Switch to the channel approach.");
+        let header = extra.find("Earlier exchanges on this card").expect(&extra);
+        assert!(extra.find("Approved plan:").unwrap() < header);
+        assert!(header < extra.find("Switch to the channel approach.").unwrap());
+        assert!(extra.contains("may not have landed"));
+        assert!(extra.contains("- Requested change: use a mutex\n"));
+        assert!(extra.contains("- Q: why a mutex?\n  A: contention is low\n"));
+        // The blank entry doesn't become an empty bullet.
+        assert!(!extra.contains("- \n"), "{extra}");
+    }
+
+    #[test]
+    fn question_extra_includes_earlier_exchanges() {
+        let log = vec!["Q: what does it do?\nA: it caches".to_string()];
+        let extra = question_extra("Stage.", None, &log, "Why cache there?");
+        let header = extra.find("the question may refer to them").expect(&extra);
+        assert!(header < extra.find("Why cache there?").unwrap());
+        assert!(extra.contains("- Q: what does it do?\n  A: it caches\n"));
+    }
+
+    #[test]
+    fn post_pr_change_extra_includes_earlier_exchanges() {
+        let bare = post_pr_change_extra(&[], " Fix the typo. ");
+        assert!(!bare.contains("Earlier exchanges"));
+        assert!(bare.ends_with("Fix the typo."));
+        let log = vec!["Requested change: add logging".to_string()];
+        let extra = post_pr_change_extra(&log, "Drop the debug log.");
+        assert!(extra.contains("- Requested change: add logging\n"));
+        assert!(extra.contains("may not have landed"));
+        assert!(extra.contains("follow-up change was requested"));
+    }
+
+    #[test]
+    fn prior_exchanges_excluding_drops_only_the_last_match() {
+        let log = vec![
+            "Requested change: x".to_string(),
+            "Q: a\nA: b".to_string(),
+            "Requested change: x".to_string(),
+        ];
+        assert_eq!(
+            prior_exchanges_excluding(&log, Some("Requested change: x")),
+            vec!["Requested change: x".to_string(), "Q: a\nA: b".to_string()]
+        );
+        assert_eq!(prior_exchanges_excluding(&log, Some("nope")), log);
+        assert_eq!(prior_exchanges_excluding(&log, None), log);
     }
 
     fn finished_card(state: CardState) -> Card {
