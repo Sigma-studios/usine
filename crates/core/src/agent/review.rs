@@ -66,7 +66,8 @@ what changed, and review ONLY those changes (you may read the surrounding code f
 headlessly with no follow-up turn, and you must NOT modify any files — this is review only. \
 Write your review as a fenced code block tagged `usine-review` containing a JSON object shaped like \
 {\"comments\": [{\"path\": \"src/foo.rs\", \"line\": 42, \"body\": \"<short, specific comment>\", \
-\"severity\": \"high\"}], \"summary\": \"<1-3 sentence overall summary>\", \"event\": \"comment\"}. \
+\"severity\": \"high\"}], \"event\": \"comment\"}. \
+Do not write an overall summary — the reviewer writes it themselves. \
 Each comment's `line` is a line number in the file's NEW version that the changes touch; omit `line` \
 only for a whole-file comment. Keep each `body` to one or two sentences — short and actionable. \
 Give every comment a `severity` — one of \"critical\" (must be fixed before merge), \"high\" \
@@ -74,7 +75,9 @@ Give every comment a `severity` — one of \"critical\" (must be fixed before me
 the author alongside the comment, so rate honestly and consistently; a comment you leave unrated \
 goes out with no criticality at all. `event` is your overall verdict: \
 \"comment\" (neutral feedback), \"request_changes\" (problems that should block), or \"approve\" (looks \
-good). If you have no inline comments, use an empty `comments` array.";
+good). A \"comment\" or \"request_changes\" verdict needs at least one comment saying why — use a \
+whole-file comment (omit `line`) if nothing is line-specific. Only an \"approve\" verdict may have an \
+empty `comments` array.";
 
 /// Prefaces the background block below, framing it as context rather than spec.
 const BACKGROUND_PREAMBLE: &str = "\
@@ -303,14 +306,13 @@ struct RawDraft {
     severity: String,
 }
 
-/// The structured object a PR-review run emits: inline comments + an overall
-/// summary and verdict.
+/// The structured object a PR-review run emits: inline comments + a verdict.
+/// The overall summary is left to the maintainer; an agent that still emits a
+/// `summary` key is tolerated (serde ignores unknown fields).
 #[derive(Debug, Default, Deserialize)]
 struct RawPrReview {
     #[serde(default)]
     comments: Vec<RawDraft>,
-    #[serde(default)]
-    summary: String,
     #[serde(default)]
     event: String,
 }
@@ -323,18 +325,18 @@ fn parse_event(s: &str) -> ReviewEvent {
     }
 }
 
-/// Parse a PR-review run's output into drafted comments (all pre-selected), an
-/// overall summary, and a verdict. Tolerant of a missing/malformed block and of
+/// Parse a PR-review run's output into drafted comments (all pre-selected) and a
+/// verdict. Any overall summary the agent writes is ignored — the maintainer
+/// writes their own. Tolerant of a missing/malformed block and of
 /// the agent emitting a bare comments array instead of the full object.
-pub fn parse_pr_review(text: &str) -> (Vec<DraftComment>, String, ReviewEvent) {
+pub fn parse_pr_review(text: &str) -> (Vec<DraftComment>, ReviewEvent) {
     let Some(block) = find_block(text) else {
-        return (Vec::new(), String::new(), ReviewEvent::Comment);
+        return (Vec::new(), ReviewEvent::Comment);
     };
     let raw: RawPrReview = serde_json::from_str::<RawPrReview>(block).unwrap_or_else(|_| {
         // Fall back to a bare array of comments.
         RawPrReview {
             comments: serde_json::from_str(block).unwrap_or_default(),
-            summary: String::new(),
             event: String::new(),
         }
     });
@@ -350,7 +352,7 @@ pub fn parse_pr_review(text: &str) -> (Vec<DraftComment>, String, ReviewEvent) {
             selected: true,
         })
         .collect();
-    (drafts, raw.summary, parse_event(&raw.event))
+    (drafts, parse_event(&raw.event))
 }
 
 // ---------------------------------------------------------------------------
@@ -650,14 +652,14 @@ mod tests {
               {\"path\":\"a.rs\",\"line\":3,\"body\":\"off by one\",\"severity\":\"HIGH\"},\
               {\"path\":\"b.rs\",\"body\":\"whole-file note\",\"severity\":\"low\"}\
             ],\"summary\":\"mostly good\",\"event\":\"request_changes\"}\n```";
-        let (drafts, summary, event) = parse_pr_review(text);
+        // The agent's "summary" is ignored, and doesn't break parsing.
+        let (drafts, event) = parse_pr_review(text);
         assert_eq!(drafts.len(), 2);
         assert_eq!(drafts[0].path, "a.rs");
         assert_eq!(drafts[0].line, Some(3));
         assert_eq!(drafts[0].severity, "high");
         assert!(drafts[0].selected, "drafts start selected");
         assert_eq!(drafts[1].line, None);
-        assert_eq!(summary, "mostly good");
         assert_eq!(event, ReviewEvent::RequestChanges);
     }
 
@@ -668,16 +670,15 @@ mod tests {
             {\"path\":\"a.rs\",\"line\":1,\"body\":\"ok\"},\
             {\"path\":\"b.rs\"}\
             ]\n```";
-        let (drafts, summary, event) = parse_pr_review(text);
+        let (drafts, event) = parse_pr_review(text);
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].path, "a.rs");
-        assert_eq!(summary, "");
         assert_eq!(event, ReviewEvent::Comment, "defaults to Comment");
     }
 
     #[test]
     fn pr_review_missing_block_is_empty() {
-        let (drafts, _, event) = parse_pr_review("no block");
+        let (drafts, event) = parse_pr_review("no block");
         assert!(drafts.is_empty());
         assert_eq!(event, ReviewEvent::Comment);
     }

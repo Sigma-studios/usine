@@ -1829,13 +1829,14 @@ fn finalize_review(
     ) {
         return Ok(());
     }
-    let (drafts, summary, event) = crate::agent::review::parse_pr_review(&result_text);
+    let (drafts, event) = crate::agent::review::parse_pr_review(&result_text);
     let n = drafts.len();
     let updated = store.mutate_review_task(review_id, |t| {
         t.cost += crate::Cost::from_usd(cost);
         t.status = ReviewStatus::AwaitingValidation {
             drafts,
-            summary,
+            // Left blank on purpose: the maintainer writes the overall summary.
+            summary: String::new(),
             event,
         };
         t.updated_at = now_millis();

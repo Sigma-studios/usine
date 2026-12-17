@@ -194,6 +194,21 @@ pub(crate) fn is_bare_approval(
         && !comments.iter().any(|c| c.selected)
 }
 
+/// True when there is nothing to post yet: no checked comment, an empty
+/// summary, and a verdict other than Approve. GitHub rejects a COMMENT or
+/// REQUEST_CHANGES review with an empty body (422), and the agent no longer
+/// drafts a summary, so Publish stays disabled until the maintainer writes one
+/// (or checks a comment, or switches to Approve).
+pub(crate) fn needs_summary(
+    comments: &[DraftComment],
+    summary: &str,
+    verdict: ReviewEvent,
+) -> bool {
+    verdict != ReviewEvent::Approve
+        && summary.trim().is_empty()
+        && !comments.iter().any(|c| c.selected)
+}
+
 /// The publish button's label: what will actually be posted. Shared by the
 /// detail panel and the diff viewer's bar so the two can't disagree.
 pub(crate) fn publish_label(
@@ -203,6 +218,9 @@ pub(crate) fn publish_label(
 ) -> String {
     if is_bare_approval(comments, summary, verdict) {
         return "Approve the PR".into();
+    }
+    if needs_summary(comments, summary, verdict) {
+        return "Write a summary to publish".into();
     }
     match comments.iter().filter(|c| c.selected).count() {
         0 => "Publish summary only".into(),
@@ -267,15 +285,21 @@ mod tests {
     }
 
     #[test]
-    fn other_verdicts_without_summary_stay_summary_only() {
-        assert_eq!(
-            publish_label(&[], "", ReviewEvent::Comment),
-            "Publish summary only"
-        );
-        assert_eq!(
-            publish_label(&[], "", ReviewEvent::RequestChanges),
-            "Publish summary only"
-        );
+    fn other_verdicts_without_summary_need_one() {
+        for verdict in [ReviewEvent::Comment, ReviewEvent::RequestChanges] {
+            assert!(needs_summary(&[comment(false)], " \n", verdict));
+            assert_eq!(
+                publish_label(&[], "", verdict),
+                "Write a summary to publish"
+            );
+            assert!(!needs_summary(&[], "Needs work", verdict));
+            assert_eq!(
+                publish_label(&[], "Needs work", verdict),
+                "Publish summary only"
+            );
+            assert!(!needs_summary(&[comment(true)], "", verdict));
+        }
+        assert!(!needs_summary(&[], "", ReviewEvent::Approve));
     }
 
     #[test]

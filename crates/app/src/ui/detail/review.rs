@@ -364,7 +364,10 @@ fn DraftSelection(
     let inert = publishing.then_some("");
 
     // A summary-only review is a legitimate outcome, so the button stays live
-    // with nothing checked — it just says what it will actually post.
+    // with nothing checked — it just says what it will actually post. With no
+    // summary either (and a non-Approve verdict) there is nothing to post: the
+    // forge would reject the empty body, so it's disabled until one is written.
+    let needs_summary = reviewdraft::needs_summary(&edits.comments, &edits.summary, edits.verdict);
     let checked_count = edits.comments.iter().filter(|c| c.selected).count();
     let publish_label = reviewdraft::publish_label(&edits.comments, &edits.summary, edits.verdict);
     let verdict = edits.verdict;
@@ -473,6 +476,7 @@ fn DraftSelection(
                         key: "{g}",
                         class: "review-summary-edit autogrow",
                         rows: "{fallback_rows(&edits.summary)}",
+                        placeholder: "The overall review comment posted with the verdict…",
                         initial_value: "{edits.summary}",
                         oninput: move |e| {
                             pushback.typed(&e.value());
@@ -499,7 +503,7 @@ fn DraftSelection(
                     // `disabled`, not just `.is-busy`'s pointer-events: keyboard
                     // focus and the ⌘↩ submit shortcut (which bails on
                     // `btn.disabled`) must not reach these either.
-                    disabled: publishing,
+                    disabled: publishing || needs_summary,
                     title: format!("{publish_label} ({})", crate::ui::shortcuts::submit_hint()),
                     onclick: move |_| {
                         crate::ui::confirm_publish_review(

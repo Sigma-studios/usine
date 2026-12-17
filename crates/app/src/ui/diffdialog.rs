@@ -1033,6 +1033,7 @@ fn ValidateBar(review_id: Uuid) -> Element {
         return rsx! {};
     };
     let publish_label = reviewdraft::publish_label(&edits.comments, &edits.summary, edits.verdict);
+    let needs_summary = reviewdraft::needs_summary(&edits.comments, &edits.summary, edits.verdict);
     let verdict = edits.verdict;
     let comments = edits.comments.clone();
     let summary = edits.summary.clone();
@@ -1071,7 +1072,7 @@ fn ValidateBar(review_id: Uuid) -> Element {
                 }
                 button {
                     class: "btn primary",
-                    disabled: publishing,
+                    disabled: publishing || needs_summary,
                     onclick: move |_| {
                         super::confirm_publish_review(
                             state,

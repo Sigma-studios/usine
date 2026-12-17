@@ -173,6 +173,11 @@ fn confirm_publish_review(
     event: ReviewEvent,
     body: String,
 ) {
+    // Nothing to post (the buttons are disabled for this; guard anyway): the
+    // forge rejects a non-approve review with an empty body.
+    if reviewdraft::needs_summary(&drafts, &body, event) {
+        return;
+    }
     // Approve with nothing else attached: say so plainly rather than describing
     // a "summary-only review" whose summary doesn't exist.
     let bare = reviewdraft::is_bare_approval(&drafts, &body, event);
