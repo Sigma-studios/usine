@@ -25,6 +25,9 @@ git2 = "0.21.0"
 keyring = "4.2"
 native_db = "0.8.2"
 native_model = "0.4.20"
+# `Store` swaps its database handle on recovery; `read_recursive` lets nested
+# `Store` calls on one thread never queue behind a pending reopen.
+parking_lot = "0.12"
 # Matches the redb `native_db` links against — only to tell the "database
 # already open" (single-writer lock) failure apart from other open errors.
 redb = "2.6.3"

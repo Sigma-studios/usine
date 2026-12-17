@@ -10,10 +10,14 @@
 //! at this app's scale a full scan + in-Rust filter for the per-project view is
 //! both simplest and plenty fast.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard};
 
 use native_db::*;
 use native_model::{native_model, Model};
@@ -440,19 +444,131 @@ static MODELS: LazyLock<Models> = LazyLock::new(|| {
     models
 });
 
+/// Minimum spacing between two reopen attempts: while the disk is still full a
+/// reopen fails too, and hammering it on every UI poll would only spam logs.
+const REOPEN_INTERVAL: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// Database read guards this thread currently holds. A reopen needs the
+    /// write lock, so it must never be attempted while the same thread still
+    /// holds a guard (a nested `Store` call) — that would self-deadlock.
+    static HELD_GUARDS: Cell<usize> = const { Cell::new(0) };
+    /// Write transactions this thread has begun, ever. [`Store::guarded`]
+    /// compares it before/after a call to tell writes from reads: only a
+    /// write's outcome says whether the disk accepts writes again.
+    static WRITE_TXNS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A read handle on the open database. Counts itself in [`HELD_GUARDS`].
+struct DbRef<'a> {
+    guard: MappedRwLockReadGuard<'a, Database<'static>>,
+}
+
+impl<'a> DbRef<'a> {
+    fn new(guard: MappedRwLockReadGuard<'a, Database<'static>>) -> Self {
+        HELD_GUARDS.with(|h| h.set(h.get() + 1));
+        DbRef { guard }
+    }
+}
+
+impl DbRef<'_> {
+    /// Shadows [`Database::rw_transaction`] to count the write in
+    /// [`WRITE_TXNS`] — counted before beginning, so a write that fails to
+    /// even start still counts as a failed write.
+    #[allow(clippy::result_large_err)] // native_db's own signature
+    fn rw_transaction(&self) -> db_type::Result<transaction::RwTransaction<'_>> {
+        WRITE_TXNS.with(|w| w.set(w.get() + 1));
+        self.guard.rw_transaction()
+    }
+}
+
+impl Drop for DbRef<'_> {
+    fn drop(&mut self) {
+        HELD_GUARDS.with(|h| h.set(h.get().saturating_sub(1)));
+    }
+}
+
+impl std::ops::Deref for DbRef<'_> {
+    type Target = Database<'static>;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+struct StoreInner {
+    /// `None` only after a reopen failed (the old handle is always dropped
+    /// first — redb's file lock forbids two handles on one file).
+    db: RwLock<Option<Database<'static>>>,
+    /// The database file; `None` for in-memory stores, which never reopen.
+    path: Option<PathBuf>,
+    last_reopen: Mutex<Option<Instant>>,
+    /// A write hit a storage failure and no write has succeeded since. Only a
+    /// successful write clears it: after a failure the reopened handle can
+    /// usually still read while every write keeps failing (disk full).
+    write_failing: AtomicBool,
+    /// The database could not be opened or read (failed reopen, or a storage
+    /// failure in a read-only call). Cleared by a successful reopen or call.
+    unavailable: AtomicBool,
+    last_error: Mutex<Option<String>>,
+    #[cfg(test)]
+    reopen_attempts: std::sync::atomic::AtomicUsize,
+}
+
+/// Read-only view of a [`Store`]'s health; see [`Store::health_probe`].
+#[derive(Clone)]
+pub struct StoreHealth {
+    inner: Arc<StoreInner>,
+}
+
+impl StoreHealth {
+    /// `(healthy, cause)`: the cause is set only while unhealthy.
+    pub fn health(&self) -> (bool, Option<String>) {
+        let healthy = !self.inner.write_failing.load(Ordering::Relaxed)
+            && !self.inner.unavailable.load(Ordering::Relaxed);
+        let err = if healthy {
+            None
+        } else {
+            self.inner.last_error.lock().ok().and_then(|e| e.clone())
+        };
+        (healthy, err)
+    }
+}
+
+/// Handle on the Usine database. Cheap to clone.
+///
+/// Self-healing: once redb hits an I/O error (e.g. ENOSPC) it poisons the
+/// handle — every later call fails with `PreviousIo` until the database is
+/// closed and reopened. Every public method therefore runs through
+/// [`Store::guarded`], which reopens the file after a storage I/O failure so
+/// the store recovers by itself once the underlying problem is gone.
 #[derive(Clone)]
 pub struct Store {
-    db: Arc<Database<'static>>,
+    inner: Arc<StoreInner>,
 }
 
 impl Store {
+    fn from_db(db: Database<'static>, path: Option<PathBuf>) -> Self {
+        Store {
+            inner: Arc::new(StoreInner {
+                db: RwLock::new(Some(db)),
+                path,
+                last_reopen: Mutex::new(None),
+                write_failing: AtomicBool::new(false),
+                unavailable: AtomicBool::new(false),
+                last_error: Mutex::new(None),
+                #[cfg(test)]
+                reopen_attempts: Default::default(),
+            }),
+        }
+    }
+
     /// Open (creating if needed) a database file at `path`.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let db = Builder::new().create(&MODELS, path)?;
-        let store = Store { db: Arc::new(db) };
+        let store = Store::from_db(db, Some(path.to_path_buf()));
         store.seed_transcript_seq();
         Ok(store)
     }
@@ -460,18 +576,146 @@ impl Store {
     /// In-memory database (used by tests).
     pub fn open_in_memory() -> Result<Self> {
         let db = Builder::new().create_in_memory(&MODELS)?;
-        Ok(Store { db: Arc::new(db) })
+        Ok(Store::from_db(db, None))
+    }
+
+    /// Whether the last database call succeeded, and the cause of the most
+    /// recent storage failure (kept for display while unhealthy).
+    pub fn health(&self) -> (bool, Option<String>) {
+        self.health_probe().health()
+    }
+
+    /// A handle that can only read [`Store::health`] — for the UI, which
+    /// otherwise never touches the store.
+    pub fn health_probe(&self) -> StoreHealth {
+        StoreHealth {
+            inner: self.inner.clone(),
+        }
+    }
+
+    /// The open database. Recursive read so nested `Store` calls on one thread
+    /// never wait behind a queued reopen. An empty slot (a previous reopen
+    /// failed) is retried here, rate-limited.
+    fn db(&self) -> Result<DbRef<'_>> {
+        {
+            let g = self.inner.db.read_recursive();
+            if let Ok(g) = RwLockReadGuard::try_map(g, |o| o.as_ref()) {
+                return Ok(DbRef::new(g));
+            }
+        }
+        self.reopen();
+        let g = self.inner.db.read_recursive();
+        match RwLockReadGuard::try_map(g, |o| o.as_ref()) {
+            Ok(g) => Ok(DbRef::new(g)),
+            Err(_) => Err(CoreError::DbUnavailable(
+                self.inner
+                    .last_error
+                    .lock()
+                    .ok()
+                    .and_then(|e| e.clone())
+                    .unwrap_or_else(|| "database is closed".into()),
+            )),
+        }
+    }
+
+    /// Close and reopen the database file, clearing redb's sticky I/O-failure
+    /// state. Rate-limited to one attempt per [`REOPEN_INTERVAL`]; a no-op for
+    /// in-memory stores and while this thread still holds a database guard.
+    fn reopen(&self) {
+        let Some(path) = self.inner.path.as_ref() else {
+            return;
+        };
+        if HELD_GUARDS.with(|h| h.get()) > 0 {
+            return;
+        }
+        {
+            let Ok(mut last) = self.inner.last_reopen.lock() else {
+                return;
+            };
+            if last.is_some_and(|t| t.elapsed() < REOPEN_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        #[cfg(test)]
+        self.inner.reopen_attempts.fetch_add(1, Ordering::Relaxed);
+        // Waits for in-flight transactions (their guards) to finish.
+        let mut slot = self.inner.db.write();
+        // Drop the old handle first: it holds redb's file lock, and a second
+        // open of the same file would fail with `DatabaseAlreadyOpen`.
+        drop(slot.take());
+        match Builder::new().create(&MODELS, path) {
+            Ok(db) => {
+                tracing::warn!("database reopened after a storage failure");
+                *slot = Some(db);
+                // The file opens again; a pending write failure still stands
+                // until a write actually succeeds.
+                self.inner.unavailable.store(false, Ordering::Relaxed);
+            }
+            Err(e) => {
+                let e = CoreError::from(e);
+                tracing::error!("database reopen failed: {e}");
+                if let Ok(mut last) = self.inner.last_error.lock() {
+                    *last = Some(e.to_string());
+                }
+                self.inner.unavailable.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Run one database operation, tracking health. A storage I/O failure
+    /// marks the store unhealthy and reopens it, then returns the original
+    /// error. A success clears only what it proves: a read clears
+    /// `unavailable`, but `write_failing` needs a successful write — the operation is never retried (mutate closures are `FnOnce`,
+    /// and with the disk still full it would fail again anyway); the next call
+    /// simply lands on the fresh handle.
+    fn guarded<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let writes_before = WRITE_TXNS.with(|w| w.get());
+        let res = f();
+        let wrote = WRITE_TXNS.with(|w| w.get()) != writes_before;
+        match &res {
+            Ok(_) => {
+                self.inner.unavailable.store(false, Ordering::Relaxed);
+                if wrote {
+                    self.inner.write_failing.store(false, Ordering::Relaxed);
+                }
+            }
+            Err(e) if e.is_storage_io() => {
+                tracing::error!("database storage failure: {e}");
+                if let Ok(mut last) = self.inner.last_error.lock() {
+                    *last = Some(e.to_string());
+                }
+                let flag = if wrote {
+                    &self.inner.write_failing
+                } else {
+                    &self.inner.unavailable
+                };
+                flag.store(true, Ordering::Relaxed);
+                self.reopen();
+            }
+            Err(_) => {}
+        }
+        res
+    }
+
+    /// Test hook: force a reopen now, bypassing the rate limit.
+    #[cfg(test)]
+    fn force_reopen(&self) {
+        *self.inner.last_reopen.lock().unwrap() = None;
+        self.reopen();
     }
 
     /// Advance the global transcript sequence past any value already on disk so
     /// new lines always sort after restored ones.
     fn seed_transcript_seq(&self) {
         let mut max = 0i64;
-        if let Ok(r) = self.db.r_transaction() {
-            if let Ok(scan) = r.scan().primary::<TranscriptRecord>() {
-                if let Ok(all) = scan.all() {
-                    for rec in all.flatten() {
-                        max = max.max(rec.seq);
+        if let Ok(db) = self.db() {
+            if let Ok(r) = db.r_transaction() {
+                if let Ok(scan) = r.scan().primary::<TranscriptRecord>() {
+                    if let Ok(all) = scan.all() {
+                        for rec in all.flatten() {
+                            max = max.max(rec.seq);
+                        }
                     }
                 }
             }
@@ -508,7 +752,10 @@ impl Store {
     /// record (or a commit failure) leaves that type untouched rather than
     /// blocking the rest.
     fn refresh_type<T: ToInput + std::fmt::Debug>(&self) {
-        let Ok(rw) = self.db.rw_transaction() else {
+        let Ok(db) = self.db() else {
+            return;
+        };
+        let Ok(rw) = db.rw_transaction() else {
             return;
         };
         if rw.refresh::<T>().is_ok() {
@@ -522,197 +769,241 @@ impl Store {
     /// first startup. [`Self::settings`] hides absence behind `Default`, so
     /// first-run detection needs this explicit probe.
     pub fn has_settings(&self) -> Result<bool> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<SettingsRecord> = r.get().primary(SETTINGS_ID)?;
-        Ok(rec.is_some())
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<SettingsRecord> = r.get().primary(SETTINGS_ID)?;
+            Ok(rec.is_some())
+        })
     }
 
     pub fn settings(&self) -> Result<AppSettings> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<SettingsRecord> = r.get().primary(SETTINGS_ID)?;
-        Ok(rec.map(|r| r.settings).unwrap_or_default())
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<SettingsRecord> = r.get().primary(SETTINGS_ID)?;
+            Ok(rec.map(|r| r.settings).unwrap_or_default())
+        })
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
-        let rec = SettingsRecord {
-            id: SETTINGS_ID,
-            settings: settings.clone(),
-        };
-        let rw = self.db.rw_transaction()?;
-        let old: Option<SettingsRecord> = rw.get().primary(SETTINGS_ID)?;
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let rec = SettingsRecord {
+                id: SETTINGS_ID,
+                settings: settings.clone(),
+            };
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<SettingsRecord> = rw.get().primary(SETTINGS_ID)?;
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     // --- UI drafts ------------------------------------------------------
 
     pub fn ui_drafts(&self) -> Result<UiDrafts> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<UiDraftsRecord> = r.get().primary(UI_DRAFTS_ID)?;
-        Ok(rec.map(|r| r.drafts).unwrap_or_default())
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<UiDraftsRecord> = r.get().primary(UI_DRAFTS_ID)?;
+            Ok(rec.map(|r| r.drafts).unwrap_or_default())
+        })
     }
 
     pub fn save_ui_drafts(&self, drafts: &UiDrafts) -> Result<()> {
-        let rec = UiDraftsRecord {
-            id: UI_DRAFTS_ID,
-            drafts: drafts.clone(),
-        };
-        let rw = self.db.rw_transaction()?;
-        let old: Option<UiDraftsRecord> = rw.get().primary(UI_DRAFTS_ID)?;
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let rec = UiDraftsRecord {
+                id: UI_DRAFTS_ID,
+                drafts: drafts.clone(),
+            };
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<UiDraftsRecord> = rw.get().primary(UI_DRAFTS_ID)?;
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     // --- API credit counter ---------------------------------------------
 
     pub fn credit_ledger(&self) -> Result<CreditLedger> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CreditLedgerRecord> = r.get().primary(CREDIT_LEDGER_ID)?;
-        Ok(rec.map(|r| r.ledger).unwrap_or_default())
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CreditLedgerRecord> = r.get().primary(CREDIT_LEDGER_ID)?;
+            Ok(rec.map(|r| r.ledger).unwrap_or_default())
+        })
     }
 
     pub fn save_credit_ledger(&self, ledger: &CreditLedger) -> Result<()> {
-        let rec = CreditLedgerRecord {
-            id: CREDIT_LEDGER_ID,
-            ledger: ledger.clone(),
-        };
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CreditLedgerRecord> = rw.get().primary(CREDIT_LEDGER_ID)?;
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let rec = CreditLedgerRecord {
+                id: CREDIT_LEDGER_ID,
+                ledger: ledger.clone(),
+            };
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CreditLedgerRecord> = rw.get().primary(CREDIT_LEDGER_ID)?;
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     // --- projects -------------------------------------------------------
 
     pub fn list_projects(&self) -> Result<Vec<Project>> {
-        let r = self.db.r_transaction()?;
-        let mut out = Vec::new();
-        for rec in r.scan().primary::<ProjectRecord>()?.all()? {
-            out.push(rec?.project);
-        }
-        out.sort_by_key(|p| p.name.to_lowercase());
-        Ok(out)
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = Vec::new();
+            for rec in r.scan().primary::<ProjectRecord>()?.all()? {
+                out.push(rec?.project);
+            }
+            out.sort_by_key(|p| p.name.to_lowercase());
+            Ok(out)
+        })
     }
 
     pub fn get_project(&self, id: Uuid) -> Result<Project> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<ProjectRecord> = r.get().primary(id.to_string())?;
-        rec.map(|r| r.project)
-            .ok_or_else(|| CoreError::NotFound(format!("project {id}")))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<ProjectRecord> = r.get().primary(id.to_string())?;
+            rec.map(|r| r.project)
+                .ok_or_else(|| CoreError::NotFound(format!("project {id}")))
+        })
     }
 
     pub fn upsert_project(&self, project: &Project) -> Result<()> {
-        let rec = ProjectRecord {
-            id: project.id.to_string(),
-            project: project.clone(),
-        };
-        let rw = self.db.rw_transaction()?;
-        let old: Option<ProjectRecord> = rw.get().primary(rec.id.clone())?;
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let rec = ProjectRecord {
+                id: project.id.to_string(),
+                project: project.clone(),
+            };
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<ProjectRecord> = rw.get().primary(rec.id.clone())?;
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     pub fn delete_project(&self, id: Uuid) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        // Remove the project.
-        if let Some(rec) = rw.get().primary::<ProjectRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        // Cascade to its cards.
-        let cards: Vec<CardRecord> = rw
-            .scan()
-            .primary::<CardRecord>()?
-            .all()?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for card in cards.into_iter().filter(|c| c.card.project_id == id) {
-            rw.remove(card)?;
-        }
-        // Cascade to its review tasks.
-        let reviews: Vec<ReviewTaskRecord> = rw
-            .scan()
-            .primary::<ReviewTaskRecord>()?
-            .all()?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for review in reviews.into_iter().filter(|r| r.task.project_id == id) {
-            rw.remove(review)?;
-        }
-        // Cascade to its dismissed-review record.
-        if let Some(rec) = rw.get().primary::<DismissedReviewsRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            // Remove the project.
+            if let Some(rec) = rw.get().primary::<ProjectRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            // Cascade to its cards.
+            let cards: Vec<CardRecord> = rw
+                .scan()
+                .primary::<CardRecord>()?
+                .all()?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for card in cards.into_iter().filter(|c| c.card.project_id == id) {
+                rw.remove(card)?;
+            }
+            // Cascade to its review tasks.
+            let reviews: Vec<ReviewTaskRecord> = rw
+                .scan()
+                .primary::<ReviewTaskRecord>()?
+                .all()?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for review in reviews.into_iter().filter(|r| r.task.project_id == id) {
+                rw.remove(review)?;
+            }
+            // Cascade to its dismissed-review record.
+            if let Some(rec) = rw.get().primary::<DismissedReviewsRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     // --- cards ----------------------------------------------------------
 
     pub fn list_cards(&self) -> Result<Vec<Card>> {
-        let r = self.db.r_transaction()?;
-        let mut out = Vec::new();
-        let mut skipped = 0usize;
-        for rec in r.scan().primary::<CardRecord>()?.all()? {
-            match rec {
-                Ok(r) => out.push(r.card),
-                // Never let a single undecodable record (e.g. a schema drift left
-                // by an intermediate dev build) blank the entire board — skip it
-                // and load the rest.
-                Err(e) => {
-                    skipped += 1;
-                    tracing::warn!("skipping undecodable card record: {e}");
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = Vec::new();
+            let mut skipped = 0usize;
+            for rec in r.scan().primary::<CardRecord>()?.all()? {
+                match rec {
+                    Ok(r) => out.push(r.card),
+                    // Never let a single undecodable record (e.g. a schema drift left
+                    // by an intermediate dev build) blank the entire board — skip it
+                    // and load the rest.
+                    Err(e) => {
+                        skipped += 1;
+                        tracing::warn!("skipping undecodable card record: {e}");
+                    }
                 }
             }
-        }
-        if skipped > 0 {
-            tracing::warn!("{skipped} card record(s) could not be decoded and were skipped");
-        }
-        Ok(out)
+            if skipped > 0 {
+                tracing::warn!("{skipped} card record(s) could not be decoded and were skipped");
+            }
+            Ok(out)
+        })
     }
 
     pub fn list_cards_for_project(&self, project_id: Uuid) -> Result<Vec<Card>> {
-        Ok(self
-            .list_cards()?
-            .into_iter()
-            .filter(|c| c.project_id == project_id)
-            .collect())
+        self.guarded(|| {
+            Ok(self
+                .list_cards()?
+                .into_iter()
+                .filter(|c| c.project_id == project_id)
+                .collect())
+        })
     }
 
     pub fn get_card(&self, id: Uuid) -> Result<Card> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardRecord> = r.get().primary(id.to_string())?;
-        rec.map(|r| r.card)
-            .ok_or_else(|| CoreError::NotFound(format!("card {id}")))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardRecord> = r.get().primary(id.to_string())?;
+            rec.map(|r| r.card)
+                .ok_or_else(|| CoreError::NotFound(format!("card {id}")))
+        })
     }
 
     pub fn upsert_card(&self, card: &Card) -> Result<()> {
-        let rec = CardRecord {
-            id: card.id.to_string(),
-            project_id: card.project_id.to_string(),
-            card: card.clone(),
-        };
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardRecord> = rw.get().primary(rec.id.clone())?;
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let rec = CardRecord {
+                id: card.id.to_string(),
+                project_id: card.project_id.to_string(),
+                card: card.clone(),
+            };
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardRecord> = rw.get().primary(rec.id.clone())?;
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// Atomically read-modify-write a card inside a single transaction. Use this
@@ -724,90 +1015,105 @@ impl Store {
     where
         F: FnOnce(&mut Card) -> Result<()>,
     {
-        let rw = self.db.rw_transaction()?;
-        let old: CardRecord = rw
-            .get()
-            .primary(id.to_string())?
-            .ok_or_else(|| CoreError::NotFound(format!("card {id}")))?;
-        let mut card = old.card.clone();
-        f(&mut card)?;
-        let rec = CardRecord {
-            id: card.id.to_string(),
-            project_id: card.project_id.to_string(),
-            card: card.clone(),
-        };
-        rw.update(old, rec)?;
-        rw.commit()?;
-        Ok(card)
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: CardRecord = rw
+                .get()
+                .primary(id.to_string())?
+                .ok_or_else(|| CoreError::NotFound(format!("card {id}")))?;
+            let mut card = old.card.clone();
+            f(&mut card)?;
+            let rec = CardRecord {
+                id: card.id.to_string(),
+                project_id: card.project_id.to_string(),
+                card: card.clone(),
+            };
+            rw.update(old, rec)?;
+            rw.commit()?;
+            Ok(card)
+        })
     }
 
     pub fn delete_card(&self, id: Uuid) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        if let Some(rec) = rw.get().primary::<CardRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        remove_transcript(&rw, id)?;
-        if let Some(rec) = rw.get().primary::<CardPlanRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        if let Some(rec) = rw.get().primary::<CardOptionsRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        if let Some(rec) = rw.get().primary::<CardAttachmentsRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        if let Some(rec) = rw.get().primary::<CardReviewRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        if let Some(rec) = rw.get().primary::<CardAnswerRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        if let Some(rec) = rw
-            .get()
-            .primary::<CardInvestigationRecord>(id.to_string())?
-        {
-            rw.remove(rec)?;
-        }
-        if let Some(rec) = rw.get().primary::<CardUpdateRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            if let Some(rec) = rw.get().primary::<CardRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            remove_transcript(&rw, id)?;
+            if let Some(rec) = rw.get().primary::<CardPlanRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            if let Some(rec) = rw.get().primary::<CardOptionsRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            if let Some(rec) = rw.get().primary::<CardAttachmentsRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            if let Some(rec) = rw.get().primary::<CardReviewRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            if let Some(rec) = rw.get().primary::<CardAnswerRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            if let Some(rec) = rw
+                .get()
+                .primary::<CardInvestigationRecord>(id.to_string())?
+            {
+                rw.remove(rec)?;
+            }
+            if let Some(rec) = rw.get().primary::<CardUpdateRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     // --- plans ----------------------------------------------------------
 
     pub fn save_plan(&self, card_id: Uuid, plan: &str) -> Result<()> {
-        let rec = CardPlanRecord {
-            card_id: card_id.to_string(),
-            plan: plan.to_string(),
-        };
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardPlanRecord> = rw.get().primary(rec.card_id.clone())?;
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let rec = CardPlanRecord {
+                card_id: card_id.to_string(),
+                plan: plan.to_string(),
+            };
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardPlanRecord> = rw.get().primary(rec.card_id.clone())?;
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     pub fn get_plan(&self, card_id: Uuid) -> Result<Option<String>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardPlanRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec.map(|r| r.plan))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardPlanRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec.map(|r| r.plan))
+        })
     }
 
     /// Drop the card's saved plan. Used by "back to the starting block", where the
     /// plan is a run artifact of the attempt being discarded — leaving it behind
     /// would feed a stale plan to the next run's prompt. Idempotent.
     pub fn delete_plan(&self, card_id: Uuid) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        if let Some(rec) = rw.get().primary::<CardPlanRecord>(card_id.to_string())? {
-            rw.remove(rec)?;
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            if let Some(rec) = rw.get().primary::<CardPlanRecord>(card_id.to_string())? {
+                rw.remove(rec)?;
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     // --- Agent Chat answers ---------------------------------------------
@@ -816,77 +1122,86 @@ impl Store {
     /// completes it when the run finishes and the earlier exchanges are kept.
     /// An empty `question` clears the stash without touching the log.
     pub fn set_question(&self, card_id: Uuid, question: &str) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardAnswerRecord> = rw.get().primary(card_id.to_string())?;
-        // Fold a legacy row's lone `answer` into `history` here too: carrying it
-        // over untouched would leave the read-side fold pairing that old answer
-        // with the *new* pending question.
-        let prior = old
-            .clone()
-            .map(CardAnswerRecord::answers)
-            .unwrap_or_default();
-        let rec = CardAnswerRecord {
-            card_id: card_id.to_string(),
-            question: question.to_string(),
-            answer: String::new(),
-            history: prior.exchanges,
-            superseded: prior.superseded,
-            pending_change: old
-                .as_ref()
-                .map(|o| o.pending_change.clone())
-                .unwrap_or_default(),
-            unread: prior.unread,
-        };
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardAnswerRecord> = rw.get().primary(card_id.to_string())?;
+            // Fold a legacy row's lone `answer` into `history` here too: carrying it
+            // over untouched would leave the read-side fold pairing that old answer
+            // with the *new* pending question.
+            let prior = old
+                .clone()
+                .map(CardAnswerRecord::answers)
+                .unwrap_or_default();
+            let rec = CardAnswerRecord {
+                card_id: card_id.to_string(),
+                question: question.to_string(),
+                answer: String::new(),
+                history: prior.exchanges,
+                superseded: prior.superseded,
+                pending_change: old
+                    .as_ref()
+                    .map(|o| o.pending_change.clone())
+                    .unwrap_or_default(),
+                unread: prior.unread,
+            };
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// The stashed question of the in-flight Agent Chat run.
     pub fn get_question(&self, card_id: Uuid) -> Result<Option<String>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardAnswerRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec.map(|r| r.question).filter(|s: &String| !s.is_empty()))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardAnswerRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec.map(|r| r.question).filter(|s: &String| !s.is_empty()))
+        })
     }
 
     /// Append an answered exchange to the card's log, consuming the stashed
     /// question and clearing `superseded` (this answer describes current work).
     /// Unbounded: the log is only dropped by "back to start" or card removal.
     pub fn set_answer(&self, card_id: Uuid, answer: &str) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardAnswerRecord> = rw.get().primary(card_id.to_string())?;
-        let mut history = old
-            .as_ref()
-            .map(|o| o.clone().answers().exchanges)
-            .unwrap_or_default();
-        history.push(QaExchange {
-            question: old.as_ref().map(|o| o.question.clone()).unwrap_or_default(),
-            answer: answer.to_string(),
-            asked_at: crate::now_millis(),
-            kind: ExchangeKind::Question,
-        });
-        let rec = CardAnswerRecord {
-            card_id: card_id.to_string(),
-            question: String::new(),
-            answer: String::new(),
-            history,
-            superseded: false,
-            pending_change: old
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardAnswerRecord> = rw.get().primary(card_id.to_string())?;
+            let mut history = old
                 .as_ref()
-                .map(|o| o.pending_change.clone())
-                .unwrap_or_default(),
-            // The board flags it until the card is opened.
-            unread: true,
-        };
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+                .map(|o| o.clone().answers().exchanges)
+                .unwrap_or_default();
+            history.push(QaExchange {
+                question: old.as_ref().map(|o| o.question.clone()).unwrap_or_default(),
+                answer: answer.to_string(),
+                asked_at: crate::now_millis(),
+                kind: ExchangeKind::Question,
+            });
+            let rec = CardAnswerRecord {
+                card_id: card_id.to_string(),
+                question: String::new(),
+                answer: String::new(),
+                history,
+                superseded: false,
+                pending_change: old
+                    .as_ref()
+                    .map(|o| o.pending_change.clone())
+                    .unwrap_or_default(),
+                // The board flags it until the card is opened.
+                unread: true,
+            };
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// Stash the change request a starting "Request changes" run will apply;
@@ -895,72 +1210,81 @@ impl Store {
     /// own instead of a new hand-off). An empty `feedback` clears the stash
     /// without touching the log.
     pub fn set_pending_change(&self, card_id: Uuid, feedback: &str) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardAnswerRecord> = rw.get().primary(card_id.to_string())?;
-        match old {
-            Some(old) => {
-                let rec = CardAnswerRecord {
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardAnswerRecord> = rw.get().primary(card_id.to_string())?;
+            match old {
+                Some(old) => {
+                    let rec = CardAnswerRecord {
+                        pending_change: feedback.to_string(),
+                        ..old.clone()
+                    };
+                    rw.update(old, rec)?;
+                }
+                // Nothing to clear on a card that never had a record.
+                None if feedback.is_empty() => {}
+                None => rw.insert(CardAnswerRecord {
+                    card_id: card_id.to_string(),
                     pending_change: feedback.to_string(),
-                    ..old.clone()
-                };
-                rw.update(old, rec)?;
+                    ..Default::default()
+                })?,
             }
-            // Nothing to clear on a card that never had a record.
-            None if feedback.is_empty() => {}
-            None => rw.insert(CardAnswerRecord {
-                card_id: card_id.to_string(),
-                pending_change: feedback.to_string(),
-                ..Default::default()
-            })?,
-        }
-        rw.commit()?;
-        Ok(())
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// The stashed change request of the in-flight change run.
     pub fn get_pending_change(&self, card_id: Uuid) -> Result<Option<String>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardAnswerRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec
-            .map(|r| r.pending_change)
-            .filter(|s: &String| !s.is_empty()))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardAnswerRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec
+                .map(|r| r.pending_change)
+                .filter(|s: &String| !s.is_empty()))
+        })
     }
 
     /// Append a change entry to the card's log: the stashed request paired with
     /// the run's recap. Consumes the stash and clears `superseded` — the recap
     /// describes the work as it now stands.
     pub fn record_change(&self, card_id: Uuid, recap: &str) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardAnswerRecord> = rw.get().primary(card_id.to_string())?;
-        let mut history = old
-            .as_ref()
-            .map(|o| o.clone().answers().exchanges)
-            .unwrap_or_default();
-        history.push(QaExchange {
-            question: old
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardAnswerRecord> = rw.get().primary(card_id.to_string())?;
+            let mut history = old
                 .as_ref()
-                .map(|o| o.pending_change.clone())
-                .unwrap_or_default(),
-            answer: recap.to_string(),
-            asked_at: crate::now_millis(),
-            kind: ExchangeKind::Change,
-        });
-        let rec = CardAnswerRecord {
-            card_id: card_id.to_string(),
-            // A question stashed alongside is left for its own run to consume.
-            question: old.as_ref().map(|o| o.question.clone()).unwrap_or_default(),
-            answer: String::new(),
-            history,
-            superseded: false,
-            pending_change: String::new(),
-            unread: old.as_ref().is_some_and(|o| o.unread),
-        };
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+                .map(|o| o.clone().answers().exchanges)
+                .unwrap_or_default();
+            history.push(QaExchange {
+                question: old
+                    .as_ref()
+                    .map(|o| o.pending_change.clone())
+                    .unwrap_or_default(),
+                answer: recap.to_string(),
+                asked_at: crate::now_millis(),
+                kind: ExchangeKind::Change,
+            });
+            let rec = CardAnswerRecord {
+                card_id: card_id.to_string(),
+                // A question stashed alongside is left for its own run to consume.
+                question: old.as_ref().map(|o| o.question.clone()).unwrap_or_default(),
+                answer: String::new(),
+                history,
+                superseded: false,
+                pending_change: String::new(),
+                unread: old.as_ref().is_some_and(|o| o.unread),
+            };
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// Append the recap of an update-from-base run that carried no note to the
@@ -968,118 +1292,138 @@ impl Store {
     /// recap describes the work as it now stands); a stashed question or
     /// change request is left for its own run.
     pub fn record_update(&self, card_id: Uuid, base: &str, recap: &str) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardAnswerRecord> = rw.get().primary(card_id.to_string())?;
-        let mut history = old
-            .as_ref()
-            .map(|o| o.clone().answers().exchanges)
-            .unwrap_or_default();
-        history.push(QaExchange {
-            question: format!("Update from {base}"),
-            answer: recap.to_string(),
-            asked_at: crate::now_millis(),
-            kind: ExchangeKind::Update,
-        });
-        let rec = match &old {
-            Some(o) => CardAnswerRecord {
-                history,
-                superseded: false,
-                ..o.clone()
-            },
-            None => CardAnswerRecord {
-                card_id: card_id.to_string(),
-                history,
-                ..Default::default()
-            },
-        };
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardAnswerRecord> = rw.get().primary(card_id.to_string())?;
+            let mut history = old
+                .as_ref()
+                .map(|o| o.clone().answers().exchanges)
+                .unwrap_or_default();
+            history.push(QaExchange {
+                question: format!("Update from {base}"),
+                answer: recap.to_string(),
+                asked_at: crate::now_millis(),
+                kind: ExchangeKind::Update,
+            });
+            let rec = match &old {
+                Some(o) => CardAnswerRecord {
+                    history,
+                    superseded: false,
+                    ..o.clone()
+                },
+                None => CardAnswerRecord {
+                    card_id: card_id.to_string(),
+                    history,
+                    ..Default::default()
+                },
+            };
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// The card's most recent answer, if it has ever answered a question.
     pub fn get_answer(&self, card_id: Uuid) -> Result<Option<String>> {
-        Ok(self
-            .get_answers(card_id)?
-            .exchanges
-            .pop()
-            .map(|e| e.answer)
-            .filter(|s: &String| !s.is_empty()))
+        self.guarded(|| {
+            Ok(self
+                .get_answers(card_id)?
+                .exchanges
+                .pop()
+                .map(|e| e.answer)
+                .filter(|s: &String| !s.is_empty()))
+        })
     }
 
     /// A card's whole Agent Chat log (empty when it has never answered).
     pub fn get_answers(&self, card_id: Uuid) -> Result<CardAnswers> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardAnswerRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec.map(CardAnswerRecord::answers).unwrap_or_default())
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardAnswerRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec.map(CardAnswerRecord::answers).unwrap_or_default())
+        })
     }
 
     /// Mark the log as superseded by a write run: the exchanges stay, but the
     /// panel stops showing any of them expanded — and an unread answer is no
     /// longer worth pointing at, since the work changed since. Idempotent.
     pub fn supersede_answers(&self, card_id: Uuid) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        if let Some(old) = rw.get().primary::<CardAnswerRecord>(card_id.to_string())? {
-            let rec = CardAnswerRecord {
-                superseded: true,
-                unread: false,
-                ..old.clone()
-            };
-            rw.update(old, rec)?;
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            if let Some(old) = rw.get().primary::<CardAnswerRecord>(card_id.to_string())? {
+                let rec = CardAnswerRecord {
+                    superseded: true,
+                    unread: false,
+                    ..old.clone()
+                };
+                rw.update(old, rec)?;
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// Mark the card's latest answer as read (the card was opened). Returns
     /// whether anything changed, so callers only notify on a real transition.
     pub fn mark_answers_read(&self, card_id: Uuid) -> Result<bool> {
-        let rw = self.db.rw_transaction()?;
-        let changed = match rw.get().primary::<CardAnswerRecord>(card_id.to_string())? {
-            Some(old) if old.unread => {
-                let rec = CardAnswerRecord {
-                    unread: false,
-                    ..old.clone()
-                };
-                rw.update(old, rec)?;
-                true
-            }
-            _ => false,
-        };
-        rw.commit()?;
-        Ok(changed)
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let changed = match rw.get().primary::<CardAnswerRecord>(card_id.to_string())? {
+                Some(old) if old.unread => {
+                    let rec = CardAnswerRecord {
+                        unread: false,
+                        ..old.clone()
+                    };
+                    rw.update(old, rec)?;
+                    true
+                }
+                _ => false,
+            };
+            rw.commit()?;
+            Ok(changed)
+        })
     }
 
     /// Drop a card's whole Agent Chat log (used by "back to start"). Idempotent.
     pub fn delete_answer(&self, card_id: Uuid) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        if let Some(rec) = rw.get().primary::<CardAnswerRecord>(card_id.to_string())? {
-            rw.remove(rec)?;
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            if let Some(rec) = rw.get().primary::<CardAnswerRecord>(card_id.to_string())? {
+                rw.remove(rec)?;
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// Every card's Agent Chat log, keyed by card id (loaded once at startup).
     /// Cards with nothing answered yet are skipped.
     pub fn all_answers(&self) -> Result<HashMap<Uuid, CardAnswers>> {
-        let r = self.db.r_transaction()?;
-        let mut out = HashMap::new();
-        for rec in r.scan().primary::<CardAnswerRecord>()?.all()? {
-            let rec = rec?;
-            let Ok(id) = Uuid::parse_str(&rec.card_id) else {
-                continue;
-            };
-            let answers = rec.answers();
-            if answers.exchanges.is_empty() {
-                continue;
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = HashMap::new();
+            for rec in r.scan().primary::<CardAnswerRecord>()?.all()? {
+                let rec = rec?;
+                let Ok(id) = Uuid::parse_str(&rec.card_id) else {
+                    continue;
+                };
+                let answers = rec.answers();
+                if answers.exchanges.is_empty() {
+                    continue;
+                }
+                out.insert(id, answers);
             }
-            out.insert(id, answers);
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     // --- investigation context ------------------------------------------
@@ -1087,30 +1431,36 @@ impl Store {
     /// Stash (or, with `None`, clear) the current investigation round's extra
     /// context so a retry re-launches the same round (see the record's doc).
     pub fn set_investigation_extra(&self, card_id: Uuid, extra: Option<&str>) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardInvestigationRecord> = rw.get().primary(card_id.to_string())?;
-        match (old, extra) {
-            (old, Some(extra)) => {
-                let rec = CardInvestigationRecord {
-                    card_id: card_id.to_string(),
-                    extra: extra.to_string(),
-                };
-                match old {
-                    Some(old) => rw.update(old, rec)?,
-                    None => rw.insert(rec)?,
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardInvestigationRecord> = rw.get().primary(card_id.to_string())?;
+            match (old, extra) {
+                (old, Some(extra)) => {
+                    let rec = CardInvestigationRecord {
+                        card_id: card_id.to_string(),
+                        extra: extra.to_string(),
+                    };
+                    match old {
+                        Some(old) => rw.update(old, rec)?,
+                        None => rw.insert(rec)?,
+                    }
                 }
+                (Some(old), None) => rw.remove(old).map(|_| ())?,
+                (None, None) => {}
             }
-            (Some(old), None) => rw.remove(old).map(|_| ())?,
-            (None, None) => {}
-        }
-        rw.commit()?;
-        Ok(())
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     pub fn get_investigation_extra(&self, card_id: Uuid) -> Result<Option<String>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardInvestigationRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec.map(|r| r.extra))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardInvestigationRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec.map(|r| r.extra))
+        })
     }
 
     // --- fix-run context ------------------------------------------------
@@ -1118,30 +1468,36 @@ impl Store {
     /// Stash (or, with `None`, clear) the task-specific extra of a fix run so a
     /// retry re-launches with the same task (see the record's doc).
     pub fn set_fix_extra(&self, card_id: Uuid, extra: Option<&str>) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardFixExtraRecord> = rw.get().primary(card_id.to_string())?;
-        match (old, extra) {
-            (old, Some(extra)) => {
-                let rec = CardFixExtraRecord {
-                    card_id: card_id.to_string(),
-                    extra: extra.to_string(),
-                };
-                match old {
-                    Some(old) => rw.update(old, rec)?,
-                    None => rw.insert(rec)?,
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardFixExtraRecord> = rw.get().primary(card_id.to_string())?;
+            match (old, extra) {
+                (old, Some(extra)) => {
+                    let rec = CardFixExtraRecord {
+                        card_id: card_id.to_string(),
+                        extra: extra.to_string(),
+                    };
+                    match old {
+                        Some(old) => rw.update(old, rec)?,
+                        None => rw.insert(rec)?,
+                    }
                 }
+                (Some(old), None) => rw.remove(old).map(|_| ())?,
+                (None, None) => {}
             }
-            (Some(old), None) => rw.remove(old).map(|_| ())?,
-            (None, None) => {}
-        }
-        rw.commit()?;
-        Ok(())
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     pub fn get_fix_extra(&self, card_id: Uuid) -> Result<Option<String>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardFixExtraRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec.map(|r| r.extra))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardFixExtraRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec.map(|r| r.extra))
+        })
     }
 
     // --- update-from-base origin ----------------------------------------
@@ -1149,74 +1505,86 @@ impl Store {
     /// Record (or, with `None`, clear) the pre-merge commit of an in-flight
     /// update-from-base (see the record's doc).
     pub fn set_update_origin(&self, card_id: Uuid, pre_merge_head: Option<&str>) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardUpdateRecord> = rw.get().primary(card_id.to_string())?;
-        match (old, pre_merge_head) {
-            (old, Some(head)) => {
-                // A new update starts with no progress of its own.
-                let rec = CardUpdateRecord {
-                    card_id: card_id.to_string(),
-                    pre_merge_head: head.to_string(),
-                    progress: String::new(),
-                };
-                match old {
-                    Some(old) => rw.update(old, rec)?,
-                    None => rw.insert(rec)?,
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardUpdateRecord> = rw.get().primary(card_id.to_string())?;
+            match (old, pre_merge_head) {
+                (old, Some(head)) => {
+                    // A new update starts with no progress of its own.
+                    let rec = CardUpdateRecord {
+                        card_id: card_id.to_string(),
+                        pre_merge_head: head.to_string(),
+                        progress: String::new(),
+                    };
+                    match old {
+                        Some(old) => rw.update(old, rec)?,
+                        None => rw.insert(rec)?,
+                    }
                 }
+                (Some(old), None) => rw.remove(old).map(|_| ())?,
+                (None, None) => {}
             }
-            (Some(old), None) => rw.remove(old).map(|_| ())?,
-            (None, None) => {}
-        }
-        rw.commit()?;
-        Ok(())
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     pub fn get_update_origin(&self, card_id: Uuid) -> Result<Option<String>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardUpdateRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec.map(|r| r.pre_merge_head).filter(|h| !h.is_empty()))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardUpdateRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec.map(|r| r.pre_merge_head).filter(|h| !h.is_empty()))
+        })
     }
 
     /// Record what an in-flight update's run got through before it stopped on
     /// a question (empty clears it). Dropped with the rest of the update's
     /// record when it lands or is cancelled.
     pub fn set_update_progress(&self, card_id: Uuid, progress: &str) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardUpdateRecord> = rw.get().primary(card_id.to_string())?;
-        match old {
-            Some(old) => {
-                let rec = CardUpdateRecord {
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardUpdateRecord> = rw.get().primary(card_id.to_string())?;
+            match old {
+                Some(old) => {
+                    let rec = CardUpdateRecord {
+                        progress: progress.to_string(),
+                        ..old.clone()
+                    };
+                    rw.update(old, rec)?;
+                }
+                None if progress.is_empty() => {}
+                None => rw.insert(CardUpdateRecord {
+                    card_id: card_id.to_string(),
+                    pre_merge_head: String::new(),
                     progress: progress.to_string(),
-                    ..old.clone()
-                };
-                rw.update(old, rec)?;
+                })?,
             }
-            None if progress.is_empty() => {}
-            None => rw.insert(CardUpdateRecord {
-                card_id: card_id.to_string(),
-                pre_merge_head: String::new(),
-                progress: progress.to_string(),
-            })?,
-        }
-        rw.commit()?;
-        Ok(())
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// All in-flight updates' parked progress, keyed by card id (loaded once
     /// at startup).
     pub fn all_update_progress(&self) -> Result<HashMap<Uuid, String>> {
-        let r = self.db.r_transaction()?;
-        let mut out = HashMap::new();
-        for rec in r.scan().primary::<CardUpdateRecord>()?.all()? {
-            let rec = rec?;
-            if rec.progress.is_empty() {
-                continue;
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = HashMap::new();
+            for rec in r.scan().primary::<CardUpdateRecord>()?.all()? {
+                let rec = rec?;
+                if rec.progress.is_empty() {
+                    continue;
+                }
+                if let Ok(id) = Uuid::parse_str(&rec.card_id) {
+                    out.insert(id, rec.progress);
+                }
             }
-            if let Ok(id) = Uuid::parse_str(&rec.card_id) {
-                out.insert(id, rec.progress);
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     // --- per-card options ----------------------------------------------
@@ -1224,215 +1592,254 @@ impl Store {
     /// Whether the card should skip planning and implement directly. Defaults to
     /// `false` for cards that have never had an option set.
     pub fn get_skip_plan(&self, card_id: Uuid) -> Result<bool> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardOptionsRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec.map(|r| r.skip_plan).unwrap_or(false))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardOptionsRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec.map(|r| r.skip_plan).unwrap_or(false))
+        })
     }
 
     /// All stored skip-plan flags, keyed by card id. The UI loads this once at
     /// startup into a signal so it never reads the store on its own thread.
     pub fn skip_plan_flags(&self) -> Result<HashMap<Uuid, bool>> {
-        let r = self.db.r_transaction()?;
-        let mut out = HashMap::new();
-        for rec in r.scan().primary::<CardOptionsRecord>()?.all()? {
-            let rec = rec?;
-            if let Ok(id) = Uuid::parse_str(&rec.card_id) {
-                out.insert(id, rec.skip_plan);
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = HashMap::new();
+            for rec in r.scan().primary::<CardOptionsRecord>()?.all()? {
+                let rec = rec?;
+                if let Ok(id) = Uuid::parse_str(&rec.card_id) {
+                    out.insert(id, rec.skip_plan);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn set_skip_plan(&self, card_id: Uuid, skip_plan: bool) -> Result<()> {
-        self.mutate_options(card_id, |o| o.skip_plan = skip_plan)
+        self.guarded(|| self.mutate_options(card_id, |o| o.skip_plan = skip_plan))
     }
 
     /// Whether the card auto-starts its self-review pass when the implementation
     /// finishes. On by default; the toggle stores the opt-out.
     pub fn get_auto_review(&self, card_id: Uuid) -> Result<bool> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardOptionsRecord> = r.get().primary(card_id.to_string())?;
-        Ok(!rec.map(|r| r.skip_auto_review).unwrap_or(false))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardOptionsRecord> = r.get().primary(card_id.to_string())?;
+            Ok(!rec.map(|r| r.skip_auto_review).unwrap_or(false))
+        })
     }
 
     /// All stored auto-review flags (true = auto-review on), keyed by card id.
     /// Loaded once at startup into a UI signal, like [`Self::skip_plan_flags`].
     pub fn auto_review_flags(&self) -> Result<HashMap<Uuid, bool>> {
-        let r = self.db.r_transaction()?;
-        let mut out = HashMap::new();
-        for rec in r.scan().primary::<CardOptionsRecord>()?.all()? {
-            let rec = rec?;
-            if let Ok(id) = Uuid::parse_str(&rec.card_id) {
-                out.insert(id, !rec.skip_auto_review);
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = HashMap::new();
+            for rec in r.scan().primary::<CardOptionsRecord>()?.all()? {
+                let rec = rec?;
+                if let Ok(id) = Uuid::parse_str(&rec.card_id) {
+                    out.insert(id, !rec.skip_auto_review);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn set_auto_review(&self, card_id: Uuid, auto: bool) -> Result<()> {
-        self.mutate_options(card_id, |o| o.skip_auto_review = !auto)
+        self.guarded(|| self.mutate_options(card_id, |o| o.skip_auto_review = !auto))
     }
 
     /// Read-modify-write the card's options record so setting one option can't
     /// reset the others to their defaults.
     fn mutate_options(&self, card_id: Uuid, f: impl FnOnce(&mut CardOptionsRecord)) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardOptionsRecord> = rw.get().primary(card_id.to_string())?;
-        let mut rec = old.clone().unwrap_or(CardOptionsRecord {
-            card_id: card_id.to_string(),
-            skip_plan: false,
-            skip_auto_review: false,
-        });
-        f(&mut rec);
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardOptionsRecord> = rw.get().primary(card_id.to_string())?;
+            let mut rec = old.clone().unwrap_or(CardOptionsRecord {
+                card_id: card_id.to_string(),
+                skip_plan: false,
+                skip_auto_review: false,
+            });
+            f(&mut rec);
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     // --- attachments ----------------------------------------------------
 
     pub fn get_attachments(&self, card_id: Uuid) -> Result<Vec<PathBuf>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardAttachmentsRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec
-            .map(|r| r.paths.into_iter().map(PathBuf::from).collect())
-            .unwrap_or_default())
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardAttachmentsRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec
+                .map(|r| r.paths.into_iter().map(PathBuf::from).collect())
+                .unwrap_or_default())
+        })
     }
 
     pub fn set_attachments(&self, card_id: Uuid, paths: &[PathBuf]) -> Result<()> {
-        let rec = CardAttachmentsRecord {
-            card_id: card_id.to_string(),
-            paths: paths
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect(),
-        };
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardAttachmentsRecord> = rw.get().primary(rec.card_id.clone())?;
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let rec = CardAttachmentsRecord {
+                card_id: card_id.to_string(),
+                paths: paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            };
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardAttachmentsRecord> = rw.get().primary(rec.card_id.clone())?;
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// Drop `paths` from an id's attachment list in one transaction and return
     /// what remains — how a session message consumes the files it was sent
     /// with, so a file attached while the send was in flight stays staged.
     pub fn unstage_attachments(&self, card_id: Uuid, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardAttachmentsRecord> = rw.get().primary(card_id.to_string())?;
-        let Some(old) = old else {
-            return Ok(Vec::new());
-        };
-        let remaining: Vec<PathBuf> = old
-            .paths
-            .iter()
-            .map(PathBuf::from)
-            .filter(|p| !paths.contains(p))
-            .collect();
-        if remaining.is_empty() {
-            rw.remove(old)?;
-        } else {
-            let new = CardAttachmentsRecord {
-                card_id: old.card_id.clone(),
-                paths: remaining
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect(),
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardAttachmentsRecord> = rw.get().primary(card_id.to_string())?;
+            let Some(old) = old else {
+                return Ok(Vec::new());
             };
-            rw.update(old, new)?;
-        }
-        rw.commit()?;
-        Ok(remaining)
+            let remaining: Vec<PathBuf> = old
+                .paths
+                .iter()
+                .map(PathBuf::from)
+                .filter(|p| !paths.contains(p))
+                .collect();
+            if remaining.is_empty() {
+                rw.remove(old)?;
+            } else {
+                let new = CardAttachmentsRecord {
+                    card_id: old.card_id.clone(),
+                    paths: remaining
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                };
+                rw.update(old, new)?;
+            }
+            rw.commit()?;
+            Ok(remaining)
+        })
     }
 
     /// All cards' attachments, keyed by card id. Loaded once into a signal at
     /// startup so the UI never reads the store on its own thread.
     pub fn all_attachments(&self) -> Result<HashMap<Uuid, Vec<PathBuf>>> {
-        let r = self.db.r_transaction()?;
-        let mut out = HashMap::new();
-        for rec in r.scan().primary::<CardAttachmentsRecord>()?.all()? {
-            let rec = rec?;
-            if let Ok(id) = Uuid::parse_str(&rec.card_id) {
-                out.insert(id, rec.paths.into_iter().map(PathBuf::from).collect());
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = HashMap::new();
+            for rec in r.scan().primary::<CardAttachmentsRecord>()?.all()? {
+                let rec = rec?;
+                if let Ok(id) = Uuid::parse_str(&rec.card_id) {
+                    out.insert(id, rec.paths.into_iter().map(PathBuf::from).collect());
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Ids of every card, session and review task — the owners an attachment
     /// record can belong to. `None` when any of those records fails to decode:
     /// its id is then unknowable, so a caller deleting "orphans" must not run.
     pub fn attachment_owner_ids(&self) -> Result<Option<std::collections::HashSet<Uuid>>> {
-        fn collect<T: ToInput>(
-            r: &transaction::RTransaction,
-            id_of: impl Fn(&T) -> Option<Uuid>,
-            out: &mut std::collections::HashSet<Uuid>,
-        ) -> Result<bool> {
-            for rec in r.scan().primary::<T>()?.all()? {
-                match rec {
-                    Ok(rec) => out.extend(id_of(&rec)),
-                    Err(_) => return Ok(false),
+        self.guarded(|| {
+            fn collect<T: ToInput>(
+                r: &transaction::RTransaction,
+                id_of: impl Fn(&T) -> Option<Uuid>,
+                out: &mut std::collections::HashSet<Uuid>,
+            ) -> Result<bool> {
+                for rec in r.scan().primary::<T>()?.all()? {
+                    match rec {
+                        Ok(rec) => out.extend(id_of(&rec)),
+                        Err(_) => return Ok(false),
+                    }
                 }
+                Ok(true)
             }
-            Ok(true)
-        }
-        let r = self.db.r_transaction()?;
-        let mut out = std::collections::HashSet::new();
-        let complete = collect::<CardRecord>(&r, |c| Some(c.card.id), &mut out)?
-            && collect::<SessionRecord>(&r, |s| Some(s.session.id), &mut out)?
-            && collect::<ReviewTaskRecord>(&r, |t| Some(t.task.id), &mut out)?;
-        Ok(complete.then_some(out))
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = std::collections::HashSet::new();
+            let complete = collect::<CardRecord>(&r, |c| Some(c.card.id), &mut out)?
+                && collect::<SessionRecord>(&r, |s| Some(s.session.id), &mut out)?
+                && collect::<ReviewTaskRecord>(&r, |t| Some(t.task.id), &mut out)?;
+            Ok(complete.then_some(out))
+        })
     }
 
     // --- PR review (recap + pending triage comments) --------------------
 
     /// Read-modify-write the card's review record, preserving the untouched field.
     fn mutate_review<F: FnOnce(&mut CardReviewRecord)>(&self, card_id: Uuid, f: F) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<CardReviewRecord> = rw.get().primary(card_id.to_string())?;
-        let mut rec = old.clone().unwrap_or_else(|| CardReviewRecord {
-            card_id: card_id.to_string(),
-            ..Default::default()
-        });
-        f(&mut rec);
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<CardReviewRecord> = rw.get().primary(card_id.to_string())?;
+            let mut rec = old.clone().unwrap_or_else(|| CardReviewRecord {
+                card_id: card_id.to_string(),
+                ..Default::default()
+            });
+            f(&mut rec);
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     pub fn set_review_recap(&self, card_id: Uuid, recap: &str) -> Result<()> {
-        self.mutate_review(card_id, |r| r.recap = recap.to_string())
+        self.guarded(|| self.mutate_review(card_id, |r| r.recap = recap.to_string()))
     }
 
     pub fn get_review_recap(&self, card_id: Uuid) -> Result<Option<String>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec.map(|r| r.recap).filter(|s: &String| !s.is_empty()))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec.map(|r| r.recap).filter(|s: &String| !s.is_empty()))
+        })
     }
 
     /// All cards' fixes recaps, keyed by card id (loaded once at startup).
     pub fn all_review_recaps(&self) -> Result<HashMap<Uuid, String>> {
-        let r = self.db.r_transaction()?;
-        let mut out = HashMap::new();
-        for rec in r.scan().primary::<CardReviewRecord>()?.all()? {
-            let rec = rec?;
-            if rec.recap.is_empty() {
-                continue;
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = HashMap::new();
+            for rec in r.scan().primary::<CardReviewRecord>()?.all()? {
+                let rec = rec?;
+                if rec.recap.is_empty() {
+                    continue;
+                }
+                if let Ok(id) = Uuid::parse_str(&rec.card_id) {
+                    out.insert(id, rec.recap);
+                }
             }
-            if let Ok(id) = Uuid::parse_str(&rec.card_id) {
-                out.insert(id, rec.recap);
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     // --- implementation hand-off ----------------------------------------
@@ -1440,67 +1847,83 @@ impl Store {
     /// Store the implement run's hand-off, or clear it (an empty [`Handoff`]) so a
     /// re-implemented card never shows the previous attempt's recap.
     pub fn set_handoff(&self, card_id: Uuid, handoff: &Handoff) -> Result<()> {
-        let json = if handoff.is_empty() {
-            String::new()
-        } else {
-            serde_json::to_string(handoff).unwrap_or_default()
-        };
-        self.mutate_review(card_id, |r| r.handoff = json)
+        self.guarded(|| {
+            let json = if handoff.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(handoff).unwrap_or_default()
+            };
+            self.mutate_review(card_id, |r| r.handoff = json)
+        })
     }
 
     pub fn get_handoff(&self, card_id: Uuid) -> Result<Option<Handoff>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec.and_then(|r| serde_json::from_str::<Handoff>(&r.handoff).ok()))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec.and_then(|r| serde_json::from_str::<Handoff>(&r.handoff).ok()))
+        })
     }
 
     /// All cards' hand-offs, keyed by card id (loaded once at startup).
     pub fn all_handoffs(&self) -> Result<HashMap<Uuid, Handoff>> {
-        let r = self.db.r_transaction()?;
-        let mut out = HashMap::new();
-        for rec in r.scan().primary::<CardReviewRecord>()?.all()? {
-            let rec = rec?;
-            let Ok(id) = Uuid::parse_str(&rec.card_id) else {
-                continue;
-            };
-            if let Ok(h) = serde_json::from_str::<Handoff>(&rec.handoff) {
-                out.insert(id, h);
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = HashMap::new();
+            for rec in r.scan().primary::<CardReviewRecord>()?.all()? {
+                let rec = rec?;
+                let Ok(id) = Uuid::parse_str(&rec.card_id) else {
+                    continue;
+                };
+                if let Ok(h) = serde_json::from_str::<Handoff>(&rec.handoff) {
+                    out.insert(id, h);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Stash the PR comments awaiting triage (so the triage run's completion can
     /// join the agent's verdicts back to them by id).
     pub fn set_pending_comments(&self, card_id: Uuid, comments: &[ReviewComment]) -> Result<()> {
-        let json = serde_json::to_string(comments).unwrap_or_else(|_| "[]".into());
-        self.mutate_review(card_id, |r| r.pending_comments = json)
+        self.guarded(|| {
+            let json = serde_json::to_string(comments).unwrap_or_else(|_| "[]".into());
+            self.mutate_review(card_id, |r| r.pending_comments = json)
+        })
     }
 
     pub fn get_pending_comments(&self, card_id: Uuid) -> Result<Vec<ReviewComment>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec
-            .and_then(|r| serde_json::from_str(&r.pending_comments).ok())
-            .unwrap_or_default())
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec
+                .and_then(|r| serde_json::from_str(&r.pending_comments).ok())
+                .unwrap_or_default())
+        })
     }
 
     /// Stash the review-comment ids a fix run is addressing, so their GitHub
     /// threads can be resolved once the run lands (see [`Self::take_pending_resolve`]).
     pub fn set_pending_resolve(&self, card_id: Uuid, ids: &[u64]) -> Result<()> {
-        self.mutate_review(card_id, |r| r.pending_resolve = ids.to_vec())
+        self.guarded(|| self.mutate_review(card_id, |r| r.pending_resolve = ids.to_vec()))
     }
 
     /// Read and clear the stashed comment ids to resolve. Clearing here means a
     /// resolve is attempted exactly once — a retry of the fix restashes its own set.
     pub fn take_pending_resolve(&self, card_id: Uuid) -> Result<Vec<u64>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
-        let ids = rec.map(|r| r.pending_resolve).unwrap_or_default();
-        if !ids.is_empty() {
-            self.mutate_review(card_id, |r| r.pending_resolve = Vec::new())?;
-        }
-        Ok(ids)
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
+            let ids = rec.map(|r| r.pending_resolve).unwrap_or_default();
+            if !ids.is_empty() {
+                self.mutate_review(card_id, |r| r.pending_resolve = Vec::new())?;
+            }
+            Ok(ids)
+        })
     }
 
     /// Stash the restart-log lines a fix run will earn *if it lands* ("Fix
@@ -1508,20 +1931,23 @@ impl Store {
     /// run's commit is real (see [`Self::take_pending_fix_qa`]). Overwrites the
     /// previous stash — each fix run states its own set.
     pub fn set_pending_fix_qa(&self, card_id: Uuid, entries: &[String]) -> Result<()> {
-        self.mutate_review(card_id, |r| r.pending_qa = entries.to_vec())
+        self.guarded(|| self.mutate_review(card_id, |r| r.pending_qa = entries.to_vec()))
     }
 
     /// Read and clear the stashed fix-run log lines. Cleared on read so they
     /// land on the log exactly once; a run that never commits leaves them for
     /// its retry (a cancel clears them explicitly).
     pub fn take_pending_fix_qa(&self, card_id: Uuid) -> Result<Vec<String>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
-        let entries = rec.map(|r| r.pending_qa).unwrap_or_default();
-        if !entries.is_empty() {
-            self.mutate_review(card_id, |r| r.pending_qa = Vec::new())?;
-        }
-        Ok(entries)
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
+            let entries = rec.map(|r| r.pending_qa).unwrap_or_default();
+            if !entries.is_empty() {
+                self.mutate_review(card_id, |r| r.pending_qa = Vec::new())?;
+            }
+            Ok(entries)
+        })
     }
 
     // --- fix-run outcomes -----------------------------------------------
@@ -1531,102 +1957,126 @@ impl Store {
     /// rather than recorded, like [`Self::set_pending_fix_qa`]: a run that never
     /// commits must leave no claim behind.
     pub fn set_pending_fix_items(&self, card_id: Uuid, items: &[FixItem]) -> Result<()> {
-        let json = serde_json::to_string(items).unwrap_or_else(|_| "[]".into());
-        self.mutate_review(card_id, |r| r.pending_fix_items = json)
+        self.guarded(|| {
+            let json = serde_json::to_string(items).unwrap_or_else(|_| "[]".into());
+            self.mutate_review(card_id, |r| r.pending_fix_items = json)
+        })
     }
 
     /// Read and clear the stashed findings. Cleared on read so one run's
     /// checklist can't describe the next; a run that never commits leaves them
     /// for its retry.
     pub fn take_pending_fix_items(&self, card_id: Uuid) -> Result<Vec<FixItem>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
-        let items: Vec<FixItem> = rec
-            .and_then(|r| serde_json::from_str(&r.pending_fix_items).ok())
-            .unwrap_or_default();
-        if !items.is_empty() {
-            self.mutate_review(card_id, |r| r.pending_fix_items = String::new())?;
-        }
-        Ok(items)
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
+            let items: Vec<FixItem> = rec
+                .and_then(|r| serde_json::from_str(&r.pending_fix_items).ok())
+                .unwrap_or_default();
+            if !items.is_empty() {
+                self.mutate_review(card_id, |r| r.pending_fix_items = String::new())?;
+            }
+            Ok(items)
+        })
     }
 
     /// Store a fix run's report, or clear it (an empty one) so a re-run never
     /// shows the previous attempt's checklist.
     pub fn set_fix_report(&self, card_id: Uuid, report: &FixReport) -> Result<()> {
-        let json = if report.is_empty() {
-            String::new()
-        } else {
-            serde_json::to_string(report).unwrap_or_default()
-        };
-        self.mutate_review(card_id, |r| r.fix_outcomes = json)
+        self.guarded(|| {
+            let json = if report.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(report).unwrap_or_default()
+            };
+            self.mutate_review(card_id, |r| r.fix_outcomes = json)
+        })
     }
 
     pub fn get_fix_report(&self, card_id: Uuid) -> Result<Option<FixReport>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
-        Ok(rec.and_then(|r| serde_json::from_str::<FixReport>(&r.fix_outcomes).ok()))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<CardReviewRecord> = r.get().primary(card_id.to_string())?;
+            Ok(rec.and_then(|r| serde_json::from_str::<FixReport>(&r.fix_outcomes).ok()))
+        })
     }
 
     /// All cards' fix reports, keyed by card id (loaded once at startup).
     pub fn all_fix_reports(&self) -> Result<HashMap<Uuid, FixReport>> {
-        let r = self.db.r_transaction()?;
-        let mut out = HashMap::new();
-        for rec in r.scan().primary::<CardReviewRecord>()?.all()? {
-            let rec = rec?;
-            let Ok(id) = Uuid::parse_str(&rec.card_id) else {
-                continue;
-            };
-            if let Ok(report) = serde_json::from_str::<FixReport>(&rec.fix_outcomes) {
-                out.insert(id, report);
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = HashMap::new();
+            for rec in r.scan().primary::<CardReviewRecord>()?.all()? {
+                let rec = rec?;
+                let Ok(id) = Uuid::parse_str(&rec.card_id) else {
+                    continue;
+                };
+                if let Ok(report) = serde_json::from_str::<FixReport>(&rec.fix_outcomes) {
+                    out.insert(id, report);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     // --- review tasks (foreign PRs under review) ------------------------
 
     /// All review tasks, across every project (loaded once at startup).
     pub fn list_review_tasks(&self) -> Result<Vec<ReviewTask>> {
-        let r = self.db.r_transaction()?;
-        let mut out = Vec::new();
-        for rec in r.scan().primary::<ReviewTaskRecord>()?.all()? {
-            match rec {
-                Ok(r) => out.push(r.task),
-                Err(e) => tracing::warn!("skipping undecodable review-task record: {e}"),
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = Vec::new();
+            for rec in r.scan().primary::<ReviewTaskRecord>()?.all()? {
+                match rec {
+                    Ok(r) => out.push(r.task),
+                    Err(e) => tracing::warn!("skipping undecodable review-task record: {e}"),
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn list_review_tasks_for_project(&self, project_id: Uuid) -> Result<Vec<ReviewTask>> {
-        Ok(self
-            .list_review_tasks()?
-            .into_iter()
-            .filter(|t| t.project_id == project_id)
-            .collect())
+        self.guarded(|| {
+            Ok(self
+                .list_review_tasks()?
+                .into_iter()
+                .filter(|t| t.project_id == project_id)
+                .collect())
+        })
     }
 
     pub fn get_review_task(&self, id: Uuid) -> Result<ReviewTask> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<ReviewTaskRecord> = r.get().primary(id.to_string())?;
-        rec.map(|r| r.task)
-            .ok_or_else(|| CoreError::NotFound(format!("review task {id}")))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<ReviewTaskRecord> = r.get().primary(id.to_string())?;
+            rec.map(|r| r.task)
+                .ok_or_else(|| CoreError::NotFound(format!("review task {id}")))
+        })
     }
 
     pub fn upsert_review_task(&self, task: &ReviewTask) -> Result<()> {
-        let rec = ReviewTaskRecord {
-            id: task.id.to_string(),
-            project_id: task.project_id.to_string(),
-            task: task.clone(),
-        };
-        let rw = self.db.rw_transaction()?;
-        let old: Option<ReviewTaskRecord> = rw.get().primary(rec.id.clone())?;
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let rec = ReviewTaskRecord {
+                id: task.id.to_string(),
+                project_id: task.project_id.to_string(),
+                task: task.clone(),
+            };
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<ReviewTaskRecord> = rw.get().primary(rec.id.clone())?;
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// Atomically read-modify-write a review task inside a single transaction
@@ -1635,95 +2085,116 @@ impl Store {
     where
         F: FnOnce(&mut ReviewTask) -> Result<()>,
     {
-        let rw = self.db.rw_transaction()?;
-        let old: ReviewTaskRecord = rw
-            .get()
-            .primary(id.to_string())?
-            .ok_or_else(|| CoreError::NotFound(format!("review task {id}")))?;
-        let mut task = old.task.clone();
-        f(&mut task)?;
-        let rec = ReviewTaskRecord {
-            id: task.id.to_string(),
-            project_id: task.project_id.to_string(),
-            task: task.clone(),
-        };
-        rw.update(old, rec)?;
-        rw.commit()?;
-        Ok(task)
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: ReviewTaskRecord = rw
+                .get()
+                .primary(id.to_string())?
+                .ok_or_else(|| CoreError::NotFound(format!("review task {id}")))?;
+            let mut task = old.task.clone();
+            f(&mut task)?;
+            let rec = ReviewTaskRecord {
+                id: task.id.to_string(),
+                project_id: task.project_id.to_string(),
+                task: task.clone(),
+            };
+            rw.update(old, rec)?;
+            rw.commit()?;
+            Ok(task)
+        })
     }
 
     /// PR numbers the user has permanently dismissed from a project's review board.
     pub fn dismissed_reviews(&self, project_id: Uuid) -> Result<Vec<u64>> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<DismissedReviewsRecord> = r.get().primary(project_id.to_string())?;
-        Ok(rec.map(|r| r.pr_numbers).unwrap_or_default())
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<DismissedReviewsRecord> = r.get().primary(project_id.to_string())?;
+            Ok(rec.map(|r| r.pr_numbers).unwrap_or_default())
+        })
     }
 
     /// Record a PR number as permanently dismissed for a project (idempotent).
     pub fn add_dismissed_review(&self, project_id: Uuid, pr_number: u64) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        let old: Option<DismissedReviewsRecord> = rw.get().primary(project_id.to_string())?;
-        let mut rec = old.clone().unwrap_or_else(|| DismissedReviewsRecord {
-            project_id: project_id.to_string(),
-            pr_numbers: Vec::new(),
-        });
-        if !rec.pr_numbers.contains(&pr_number) {
-            rec.pr_numbers.push(pr_number);
-        }
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<DismissedReviewsRecord> = rw.get().primary(project_id.to_string())?;
+            let mut rec = old.clone().unwrap_or_else(|| DismissedReviewsRecord {
+                project_id: project_id.to_string(),
+                pr_numbers: Vec::new(),
+            });
+            if !rec.pr_numbers.contains(&pr_number) {
+                rec.pr_numbers.push(pr_number);
+            }
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     pub fn delete_review_task(&self, id: Uuid) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        if let Some(rec) = rw.get().primary::<ReviewTaskRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        // Review-run activity is stored in the transcript table keyed by the task id.
-        remove_transcript(&rw, id)?;
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            if let Some(rec) = rw.get().primary::<ReviewTaskRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            // Review-run activity is stored in the transcript table keyed by the task id.
+            remove_transcript(&rw, id)?;
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     // --- sessions (one-off agent chats) -----------------------------------
 
     /// All sessions (loaded once at startup).
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
-        let r = self.db.r_transaction()?;
-        let mut out = Vec::new();
-        for rec in r.scan().primary::<SessionRecord>()?.all()? {
-            match rec {
-                Ok(r) => out.push(r.session),
-                Err(e) => tracing::warn!("skipping undecodable session record: {e}"),
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let mut out = Vec::new();
+            for rec in r.scan().primary::<SessionRecord>()?.all()? {
+                match rec {
+                    Ok(r) => out.push(r.session),
+                    Err(e) => tracing::warn!("skipping undecodable session record: {e}"),
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn get_session(&self, id: Uuid) -> Result<Session> {
-        let r = self.db.r_transaction()?;
-        let rec: Option<SessionRecord> = r.get().primary(id.to_string())?;
-        rec.map(|r| r.session)
-            .ok_or_else(|| CoreError::NotFound(format!("session {id}")))
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let rec: Option<SessionRecord> = r.get().primary(id.to_string())?;
+            rec.map(|r| r.session)
+                .ok_or_else(|| CoreError::NotFound(format!("session {id}")))
+        })
     }
 
     pub fn upsert_session(&self, session: &Session) -> Result<()> {
-        let rec = SessionRecord {
-            id: session.id.to_string(),
-            session: session.clone(),
-        };
-        let rw = self.db.rw_transaction()?;
-        let old: Option<SessionRecord> = rw.get().primary(rec.id.clone())?;
-        match old {
-            Some(old) => rw.update(old, rec)?,
-            None => rw.insert(rec)?,
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let rec = SessionRecord {
+                id: session.id.to_string(),
+                session: session.clone(),
+            };
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: Option<SessionRecord> = rw.get().primary(rec.id.clone())?;
+            match old {
+                Some(old) => rw.update(old, rec)?,
+                None => rw.insert(rec)?,
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// Atomically read-modify-write a session inside a single transaction
@@ -1732,35 +2203,41 @@ impl Store {
     where
         F: FnOnce(&mut Session) -> Result<()>,
     {
-        let rw = self.db.rw_transaction()?;
-        let old: SessionRecord = rw
-            .get()
-            .primary(id.to_string())?
-            .ok_or_else(|| CoreError::NotFound(format!("session {id}")))?;
-        let mut session = old.session.clone();
-        f(&mut session)?;
-        let rec = SessionRecord {
-            id: session.id.to_string(),
-            session: session.clone(),
-        };
-        rw.update(old, rec)?;
-        rw.commit()?;
-        Ok(session)
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            let old: SessionRecord = rw
+                .get()
+                .primary(id.to_string())?
+                .ok_or_else(|| CoreError::NotFound(format!("session {id}")))?;
+            let mut session = old.session.clone();
+            f(&mut session)?;
+            let rec = SessionRecord {
+                id: session.id.to_string(),
+                session: session.clone(),
+            };
+            rw.update(old, rec)?;
+            rw.commit()?;
+            Ok(session)
+        })
     }
 
     /// Remove a session along with its transcript rows and its attachments
     /// record (the files themselves are the caller's to delete).
     pub fn delete_session(&self, id: Uuid) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        if let Some(rec) = rw.get().primary::<SessionRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        remove_transcript(&rw, id)?;
-        if let Some(rec) = rw.get().primary::<CardAttachmentsRecord>(id.to_string())? {
-            rw.remove(rec)?;
-        }
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            if let Some(rec) = rw.get().primary::<SessionRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            remove_transcript(&rw, id)?;
+            if let Some(rec) = rw.get().primary::<CardAttachmentsRecord>(id.to_string())? {
+                rw.remove(rec)?;
+            }
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     // --- transcripts ----------------------------------------------------
@@ -1768,24 +2245,30 @@ impl Store {
     /// Remove every transcript row of `card_id` (a card, review task or
     /// session).
     pub fn delete_transcript(&self, card_id: Uuid) -> Result<()> {
-        let rw = self.db.rw_transaction()?;
-        remove_transcript(&rw, card_id)?;
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            remove_transcript(&rw, card_id)?;
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     pub fn append_transcript(&self, card_id: Uuid, ts: i64, line: &str) -> Result<()> {
-        let rec = TranscriptRecord {
-            id: Uuid::new_v4().to_string(),
-            card_id: card_id.to_string(),
-            ts,
-            seq: TRANSCRIPT_SEQ.fetch_add(1, Ordering::Relaxed),
-            line: line.to_string(),
-        };
-        let rw = self.db.rw_transaction()?;
-        rw.insert(rec)?;
-        rw.commit()?;
-        Ok(())
+        self.guarded(|| {
+            let rec = TranscriptRecord {
+                id: Uuid::new_v4().to_string(),
+                card_id: card_id.to_string(),
+                ts,
+                seq: TRANSCRIPT_SEQ.fetch_add(1, Ordering::Relaxed),
+                line: line.to_string(),
+            };
+            let db = self.db()?;
+            let rw = db.rw_transaction()?;
+            rw.insert(rec)?;
+            rw.commit()?;
+            Ok(())
+        })
     }
 
     /// The stored lines with their timestamps, in append order — what the UI's
@@ -1793,26 +2276,31 @@ impl Store {
     /// table has no `card_id` secondary key, so this is a full scan: call it off
     /// the async worker.
     pub fn load_transcript_entries(&self, card_id: Uuid) -> Result<Vec<(i64, String)>> {
-        let r = self.db.r_transaction()?;
-        let wanted = card_id.to_string();
-        let mut rows: Vec<TranscriptRecord> = Vec::new();
-        for rec in r.scan().primary::<TranscriptRecord>()?.all()? {
-            let rec = rec?;
-            if rec.card_id == wanted {
-                rows.push(rec);
+        self.guarded(|| {
+            let db = self.db()?;
+            let r = db.r_transaction()?;
+            let wanted = card_id.to_string();
+            let mut rows: Vec<TranscriptRecord> = Vec::new();
+            for rec in r.scan().primary::<TranscriptRecord>()?.all()? {
+                let rec = rec?;
+                if rec.card_id == wanted {
+                    rows.push(rec);
+                }
             }
-        }
-        // (ts, seq): seq breaks ties so same-millisecond lines keep append order.
-        rows.sort_by_key(|t| (t.ts, t.seq));
-        Ok(rows.into_iter().map(|t| (t.ts, t.line)).collect())
+            // (ts, seq): seq breaks ties so same-millisecond lines keep append order.
+            rows.sort_by_key(|t| (t.ts, t.seq));
+            Ok(rows.into_iter().map(|t| (t.ts, t.line)).collect())
+        })
     }
 
     pub fn load_transcript(&self, card_id: Uuid) -> Result<Vec<String>> {
-        Ok(self
-            .load_transcript_entries(card_id)?
-            .into_iter()
-            .map(|(_, line)| line)
-            .collect())
+        self.guarded(|| {
+            Ok(self
+                .load_transcript_entries(card_id)?
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect())
+        })
     }
 }
 
@@ -1897,6 +2385,218 @@ mod tests {
     use crate::domain::config::{CardConfig, ProjectConfig};
     use crate::domain::model::{CardState, DesignSub};
     use std::path::PathBuf;
+
+    fn attempts(store: &Store) -> usize {
+        store.inner.reopen_attempts.load(Ordering::Relaxed)
+    }
+
+    fn sample_card(store: &Store) -> Card {
+        let project = Project::new("p", PathBuf::from("/tmp/p"), ProjectConfig::default());
+        store.upsert_project(&project).unwrap();
+        let card = Card::new(project.id, "c", "d", CardConfig::default());
+        store.upsert_card(&card).unwrap();
+        card
+    }
+
+    #[test]
+    fn reopen_keeps_data_and_accepts_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("u.db")).unwrap();
+        let card = sample_card(&store);
+        store.force_reopen();
+        assert_eq!(attempts(&store), 1);
+        // No `DatabaseAlreadyOpen`: the old handle was dropped first.
+        assert!(store.health().0, "{:?}", store.health());
+        assert_eq!(store.get_card(card.id).unwrap().id, card.id);
+        store.save_plan(card.id, "after reopen").unwrap();
+        assert_eq!(
+            store.get_plan(card.id).unwrap().as_deref(),
+            Some("after reopen")
+        );
+    }
+
+    #[test]
+    fn in_memory_store_never_reopens() {
+        let store = Store::open_in_memory().unwrap();
+        let card = sample_card(&store);
+        store.force_reopen();
+        assert_eq!(attempts(&store), 0);
+        assert!(store.get_card(card.id).is_ok());
+    }
+
+    #[test]
+    fn reopen_is_skipped_while_this_thread_holds_a_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("u.db")).unwrap();
+        let held = store.db().unwrap();
+        // Would self-deadlock on the write lock if attempted.
+        store.force_reopen();
+        assert_eq!(attempts(&store), 0);
+        drop(held);
+        store.force_reopen();
+        assert_eq!(attempts(&store), 1);
+    }
+
+    #[test]
+    fn nested_reads_do_not_deadlock_against_a_queued_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("u.db")).unwrap();
+        let card = sample_card(&store);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let reader = {
+            let store = store.clone();
+            let done_tx = done_tx.clone();
+            std::thread::spawn(move || {
+                let outer = store.db().unwrap();
+                // Let the other thread queue its write lock behind `outer`.
+                std::thread::sleep(Duration::from_millis(200));
+                // A plain `read()` would now wait behind the queued writer,
+                // which itself waits for `outer`: deadlock.
+                assert!(store.get_card(card.id).is_ok());
+                drop(outer);
+                done_tx.send("reader").unwrap();
+            })
+        };
+        let reopener = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                store.force_reopen();
+                done_tx.send("reopener").unwrap();
+            })
+        };
+        for _ in 0..2 {
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("deadlock: a thread never finished");
+        }
+        reader.join().unwrap();
+        reopener.join().unwrap();
+        assert_eq!(attempts(&store), 1);
+        assert!(store.get_card(card.id).is_ok());
+    }
+
+    #[test]
+    fn failed_reopen_is_rate_limited_then_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        let store = Store::open(&sub.join("u.db")).unwrap();
+        sample_card(&store);
+
+        // Make reopening impossible: the database's directory is gone.
+        std::fs::remove_dir_all(&sub).unwrap();
+        store.force_reopen();
+        assert_eq!(attempts(&store), 1);
+        let (healthy, cause) = store.health();
+        assert!(!healthy);
+        assert!(cause.is_some());
+
+        // Empty slot: calls fail fast, and within 5s make no new attempt.
+        let err = store.list_cards().unwrap_err();
+        assert!(matches!(err, CoreError::DbUnavailable(_)), "{err}");
+        assert!(store.settings().is_err());
+        assert_eq!(attempts(&store), 1);
+
+        // Once the cause is fixed and the interval has passed, the next call
+        // reopens and succeeds without any restart.
+        std::fs::create_dir_all(&sub).unwrap();
+        *store.inner.last_reopen.lock().unwrap() = None;
+        assert!(store.list_cards().is_ok());
+        assert_eq!(attempts(&store), 2);
+        assert!(store.health().0);
+    }
+
+    /// End-to-end against a real full disk. Needs a small dedicated
+    /// filesystem, so it is opt-in — on Linux, without root:
+    /// `unshare -rm sh -c 'mkdir -p /tmp/uf && mount -t tmpfs -o size=4m tmpfs /tmp/uf &&
+    ///  USINE_ENOSPC_DIR=/tmp/uf cargo test -p usine-core --lib real_enospc -- --ignored'`
+    #[test]
+    #[ignore = "needs USINE_ENOSPC_DIR on a tiny dedicated filesystem"]
+    fn real_enospc_recovers_without_restart() {
+        let dir = PathBuf::from(std::env::var("USINE_ENOSPC_DIR").expect("USINE_ENOSPC_DIR"));
+        let store = Store::open(&dir.join("u.db")).unwrap();
+        let card = sample_card(&store);
+
+        // Fill the disk with transcript rows until a write fails.
+        let line = "x".repeat(64 * 1024);
+        let err = (0..10_000)
+            .find_map(|i| store.append_transcript(card.id, i, &line).err())
+            .expect("the disk never filled");
+        assert!(err.is_storage_io(), "{err:?}");
+        assert!(err.to_string().contains("No space left on device"), "{err}");
+        assert!(!store.health().0);
+
+        // Free the space: the original bug left the store failing here forever.
+        store.delete_transcript(card.id).ok();
+        let filler = dir.join("filler");
+        let _ = std::fs::remove_file(&filler);
+        std::thread::sleep(REOPEN_INTERVAL + Duration::from_millis(200));
+        // Whatever state the failure left, within one interval the store must
+        // answer again and accept writes.
+        let mut ok = false;
+        for _ in 0..3 {
+            if store.list_cards().is_ok() && store.save_plan(card.id, "back").is_ok() {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(REOPEN_INTERVAL);
+        }
+        assert!(ok, "store never recovered: {:?}", store.health());
+        assert!(store.health().0);
+        assert_eq!(store.get_card(card.id).unwrap().id, card.id);
+        assert_eq!(store.get_plan(card.id).unwrap().as_deref(), Some("back"));
+    }
+
+    #[test]
+    fn read_storage_failure_clears_on_the_next_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("u.db")).unwrap();
+        let enospc = || CoreError::Io(std::io::Error::from_raw_os_error(28));
+        // A read failure whose reopen succeeds leaves the store healthy.
+        assert!(store.guarded(|| Err::<(), _>(enospc())).is_err());
+        assert_eq!(attempts(&store), 1);
+        assert_eq!(store.health(), (true, None));
+        // Within the rate limit there is no reopen, so the flag stands.
+        assert!(store.guarded(|| Err::<(), _>(enospc())).is_err());
+        assert_eq!(attempts(&store), 1);
+        let (healthy, cause) = store.health();
+        assert!(!healthy);
+        assert!(cause.unwrap().contains("No space left on device"));
+        // A non-I/O error leaves the flag alone.
+        assert!(store.get_card(Uuid::new_v4()).is_err());
+        assert!(!store.health().0);
+        // The next successful call clears it.
+        store.has_settings().unwrap();
+        assert_eq!(store.health(), (true, None));
+    }
+
+    #[test]
+    fn write_failure_survives_reads_until_a_write_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("u.db")).unwrap();
+        let card = sample_card(&store);
+        // A write that fails with ENOSPC after beginning its transaction.
+        let res = store.guarded(|| {
+            let db = store.db()?;
+            let _rw = db.rw_transaction()?;
+            Err::<(), _>(CoreError::Io(std::io::Error::from_raw_os_error(28)))
+        });
+        assert!(res.is_err());
+        assert!(!store.health().0);
+        // The reopened handle reads fine — that must not hide the banner.
+        store.list_cards().unwrap();
+        store.get_card(card.id).unwrap();
+        let (healthy, cause) = store.health();
+        assert!(!healthy);
+        assert!(cause.unwrap().contains("No space left on device"));
+        // Neither does a successful reopen.
+        store.force_reopen();
+        assert!(!store.health().0);
+        // A successful write does.
+        store.save_plan(card.id, "ok").unwrap();
+        assert_eq!(store.health(), (true, None));
+    }
 
     #[test]
     fn rebuild_round_trips_all_records() {
@@ -2366,7 +3066,8 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let card_id = Uuid::new_v4();
         {
-            let rw = store.db.rw_transaction().unwrap();
+            let db = store.db().unwrap();
+            let rw = db.rw_transaction().unwrap();
             rw.insert(CardAnswerRecord {
                 card_id: card_id.to_string(),
                 question: "old question".into(),

@@ -108,5 +108,5 @@ pub use infra::git::{
     origin_url, remote_tracking_base, sanitize_branch_name, GitOps, MergeOutcome, RealGit, SimGit,
     UpstreamChanges,
 };
-pub use infra::persistence::{rebuild_database, CreditLedger, SessionCost, Store};
+pub use infra::persistence::{rebuild_database, CreditLedger, SessionCost, Store, StoreHealth};
 pub use infra::secrets::SecretString;

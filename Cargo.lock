@@ -6207,6 +6207,7 @@ dependencies = [
  "keyring",
  "native_db",
  "native_model",
+ "parking_lot",
  "redb 2.6.3",
  "reqwest",
  "serde",

@@ -7,6 +7,7 @@ mod board;
 mod card;
 mod cardmenu;
 mod confirm;
+mod dbhealth;
 mod detail;
 mod diffdialog;
 pub(crate) mod drafts;
@@ -30,6 +31,7 @@ pub use adoptdialog::AdoptDialogHost;
 pub use board::BoardArea;
 pub use cardmenu::CardMenuHost;
 pub use confirm::ConfirmHost;
+pub use dbhealth::DbHealthBanner;
 pub use detail::DetailArea;
 #[cfg(debug_assertions)]
 pub(crate) use diffdialog::open_diff_dialog;

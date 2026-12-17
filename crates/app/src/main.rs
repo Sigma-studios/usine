@@ -33,9 +33,9 @@ use futures::StreamExt;
 use state::AppState;
 use toast::ToastHost;
 use ui::{
-    AdoptDialogHost, BoardArea, CardMenuHost, ConfirmHost, DetailArea, DiffDialogHost, NewCardHost,
-    NewSessionHost, PanelResizeHost, ProjectSettingsModal, SearchHost, SettingsModal, ShortcutHost,
-    Sidebar, UsageBar,
+    AdoptDialogHost, BoardArea, CardMenuHost, ConfirmHost, DbHealthBanner, DetailArea,
+    DiffDialogHost, NewCardHost, NewSessionHost, PanelResizeHost, ProjectSettingsModal, SearchHost,
+    SettingsModal, ShortcutHost, Sidebar, UsageBar,
 };
 
 const CSS: &str = include_str!("style.css");
@@ -602,6 +602,7 @@ fn App() -> Element {
         // panel drag listener.
         PanelResizeHost {}
         div { class: "app-shell",
+            DbHealthBanner {}
             div { class: "app",
                 Sidebar {}
                 BoardArea {}

@@ -18,7 +18,7 @@ use usine_core::{
     ForgeRegistry, GitOps, Handoff, OpenPr, Outcome, PrInfo, PreviewStatus, PreviewUrl, Project,
     ProjectConfig, Provider, ProviderFactory, QueuedTarget, RealFactory, RealGit, ReviewStatus,
     ReviewSub, ReviewTask, RunSub, Session, SessionStatus, Severity, SimFactory, SimForge, SimGit,
-    Store, TestItem, UsageSnapshot,
+    Store, StoreHealth, TestItem, UsageSnapshot,
 };
 use uuid::Uuid;
 
@@ -52,6 +52,9 @@ pub enum BoardMode {
 #[derive(Clone)]
 struct Backend {
     exec: ExecutorHandle,
+    /// Read-only health of the store the executor owns — for the "database
+    /// writes are failing" banner. Cannot read or write any data.
+    db_health: StoreHealth,
 }
 
 #[derive(Clone, Copy)]
@@ -283,6 +286,7 @@ impl AppState {
         let store_for_mcp = persisted.then(|| store.clone());
         #[cfg(not(all(feature = "mcp", unix)))]
         let _ = persisted;
+        let db_health = store.health_probe();
         // The executor takes the store; the UI keeps no handle of its own.
         let (exec, rx) = spawn_executor_with_forges(
             ExecutorConfig {
@@ -308,7 +312,7 @@ impl AppState {
         }
 
         AppState {
-            backend: Signal::new(Backend { exec }),
+            backend: Signal::new(Backend { exec, db_health }),
             projects: Signal::new(projects),
             cards: Signal::new(cards),
             settings: Signal::new(settings),
@@ -354,6 +358,11 @@ impl AppState {
             return;
         }
         self.backend.read().exec.send(cmd);
+    }
+
+    /// `(healthy, cause)` of the store; see [`StoreHealth::health`].
+    pub fn db_health(&self) -> (bool, Option<String>) {
+        self.backend.peek().db_health.health()
     }
 
     /// An owned clone of the executor handle, for callers that must run *without*
