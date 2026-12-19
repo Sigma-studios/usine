@@ -9,14 +9,16 @@ use std::path::PathBuf;
 
 use crate::ui::dropdown::{Dropdown, DropdownItem};
 use dioxus::prelude::*;
-use usine_core::{ExecutorCommand, ModelSpec, Provider, SessionAccess};
+use usine_core::{ExecutorCommand, ModelSpec, Provider, SessionAccess, Severity};
 use uuid::Uuid;
 
 use super::detail::drop_files;
 use super::{
-    claude_code_folders, dedup_existing, expand_tilde, folder_suggestions, home_dir, shorten_home,
+    claude_code_folders, dedup_existing, expand_tilde, folder_status, folder_suggestions, home_dir,
+    shorten_home, FolderStatus,
 };
 use crate::state::AppState;
+use crate::toast::push_toast;
 use crate::ui::detail::{attach_from_clipboard, paste_pending, AttachButton, AttachmentChips};
 use crate::ui::widgets::{parse_provider, provider_value, ModelEffortPicker};
 
@@ -110,9 +112,14 @@ fn NewSessionDialog(draft_id: Uuid) -> Element {
     // Which button sent the pending create: it alone shows the busy label.
     let mut saving = use_signal(|| false);
     let mut dragging = use_signal(|| false);
+    // Bumped after "Create folder" succeeds, so the disk is checked again.
+    let mut fs_rev = use_signal(|| 0u32);
+    let mut creating = use_signal(|| false);
 
+    let _ = fs_rev();
     let resolved = expand_tilde(&folder.read(), home.as_deref());
-    let folder_ok = resolved.is_absolute() && resolved.is_dir();
+    let status = folder_status(&resolved);
+    let folder_ok = status == FolderStatus::Ok;
     let has_files = !state.card_attachments(draft_id).is_empty();
     let starting = STARTING();
     // An image paste still being read is held off both ways: a start would
@@ -213,7 +220,38 @@ fn NewSessionDialog(draft_id: Uuid) -> Element {
                             "Browse…"
                         }
                     }
-                    if !folder.read().trim().is_empty() && !folder_ok {
+                    if status == FolderStatus::Missing {
+                        div { class: "hint warn folder-missing",
+                            "Folder doesn't exist."
+                            button {
+                                class: "btn small",
+                                disabled: creating(),
+                                onclick: move |_| {
+                                    if *creating.peek() {
+                                        return;
+                                    }
+                                    let path = expand_tilde(&folder.peek(), home_dir().as_deref());
+                                    creating.set(true);
+                                    spawn(async move {
+                                        let res = tokio::fs::create_dir_all(&path).await;
+                                        creating.set(false);
+                                        let shown = shorten_home(&path, home_dir().as_deref());
+                                        match res {
+                                            Ok(()) => {
+                                                fs_rev += 1;
+                                                push_toast(Severity::Success, format!("Created {shown}"));
+                                            }
+                                            Err(e) => push_toast(
+                                                Severity::Error,
+                                                format!("Couldn't create {shown}: {e}"),
+                                            ),
+                                        }
+                                    });
+                                },
+                                if creating() { "Creating…" } else { "Create folder" }
+                            }
+                        }
+                    } else if status == FolderStatus::Invalid {
                         div { class: "hint warn", "Not an existing folder." }
                     }
                     if !suggestions.is_empty() {

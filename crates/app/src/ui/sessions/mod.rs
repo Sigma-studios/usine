@@ -35,6 +35,45 @@ pub(crate) fn expand_tilde(input: &str, home: Option<&Path>) -> PathBuf {
     }
 }
 
+/// What the new-session dialog's folder field points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FolderStatus {
+    /// Nothing typed: no hint.
+    Empty,
+    /// An absolute path to an existing folder: a session can start there.
+    Ok,
+    /// An absolute path where nothing exists yet: it can be created.
+    Missing,
+    /// A relative path, a missing path with `..` in it, or something other
+    /// than a folder is in the way.
+    Invalid,
+}
+
+/// Classify the typed folder, as resolved by [`expand_tilde`].
+pub(crate) fn folder_status(resolved: &Path) -> FolderStatus {
+    if resolved.as_os_str().is_empty() {
+        return FolderStatus::Empty;
+    }
+    if !resolved.is_absolute() {
+        return FolderStatus::Invalid;
+    }
+    // `..` isn't offered for creation: `create_dir_all` would also create the
+    // folders it steps over (`~/a/typo/../b` makes `~/a/typo`), and resolving
+    // it by hand is wrong across symlinks.
+    let has_parent_dir = resolved
+        .components()
+        .any(|c| c == std::path::Component::ParentDir);
+    // `symlink_metadata` so a dangling symlink counts as "in the way" rather
+    // than missing: creating over it would fail anyway.
+    match std::fs::symlink_metadata(resolved) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !has_parent_dir => {
+            FolderStatus::Missing
+        }
+        _ if resolved.is_dir() => FolderStatus::Ok,
+        _ => FolderStatus::Invalid,
+    }
+}
+
 /// `path` with the home prefix shown as `~`.
 pub(crate) fn shorten_home(path: &Path, home: Option<&Path>) -> String {
     if let Some(h) = home {
@@ -360,6 +399,33 @@ mod tests {
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(is_launchable(&bin));
         }
+    }
+
+    #[test]
+    fn folder_status_classifies_the_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert_eq!(folder_status(dir), FolderStatus::Ok);
+        let nested = dir.join("new/proj");
+        assert_eq!(folder_status(&nested), FolderStatus::Missing);
+        // `..` over a missing folder would create the folder it steps over.
+        assert_eq!(
+            folder_status(&dir.join("typo/../proj")),
+            FolderStatus::Invalid
+        );
+        // An existing folder reached through `..` is still fine.
+        std::fs::create_dir(dir.join("a")).unwrap();
+        assert_eq!(folder_status(&dir.join("a/..")), FolderStatus::Ok);
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(folder_status(&file), FolderStatus::Invalid);
+        // Below a file nothing can be created (ENOTDIR, not "not found").
+        assert_eq!(folder_status(&file.join("sub")), FolderStatus::Invalid);
+        assert_eq!(folder_status(Path::new("rel/path")), FolderStatus::Invalid);
+        assert_eq!(
+            folder_status(&expand_tilde("   ", None)),
+            FolderStatus::Empty
+        );
     }
 
     fn tempfile_dir() -> PathBuf {

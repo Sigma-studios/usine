@@ -1528,6 +1528,7 @@ button.change-path.link:hover { color: var(--accent); text-decoration: underline
 .modal.new-session { width: min(560px, 92vw); }
 .new-session textarea { width: 100%; box-sizing: border-box; }
 .new-session .row input { flex: 1; }
+.new-session .folder-missing { display: flex; align-items: center; gap: 8px; }
 .folder-suggestions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .folder-chip {
   background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
