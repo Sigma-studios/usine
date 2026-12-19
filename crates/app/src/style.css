@@ -847,6 +847,22 @@ body.resizing .info-tip { visibility: hidden; opacity: 0; }
   display: block; max-width: 100%; max-height: calc(85vh - 80px); border-radius: 6px;
 }
 .modal.image-preview .modal-body { margin-bottom: 0; }
+.modal.image-preview video {
+  display: block; max-width: 100%; max-height: calc(85vh - 80px); border-radius: 6px;
+  background: #000;
+}
+/* The media lightbox: title on the left, actions on the right. No blur behind
+   it (see `.modal` above for why). */
+.modal-overlay.media-overlay { backdrop-filter: none; }
+.media-preview-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-bottom: 10px; min-width: 260px;
+}
+.media-preview-header .modal-title {
+  margin-bottom: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+}
+.media-preview-actions { display: flex; gap: 6px; flex: none; }
+.media-preview-close { font-size: 16px; line-height: 1; padding-left: 9px; padding-right: 9px; }
 
 /* The large framed modal (header + fill body) used by the diff dialog. */
 .modal.modal-large {
@@ -1378,6 +1394,30 @@ button.md-link {
   font: inherit; text-align: inherit;
 }
 button.md-link:hover { text-decoration: underline; }
+/* `![caption](target)` embeds: small inline thumbnails, side by side when
+   several share a paragraph. The background holds a remote one's space while
+   it loads. */
+.md-media {
+  display: inline-block; vertical-align: middle; margin: 4px 6px 4px 0;
+  max-width: 240px; max-height: 160px; min-width: 32px; min-height: 32px; object-fit: cover;
+  border: 1px solid var(--border); border-radius: 6px; cursor: zoom-in;
+  background: var(--panel-2);
+}
+.md-media:hover { outline: 2px solid var(--accent); outline-offset: 1px; }
+.md-media-video { position: relative; display: inline-block; vertical-align: middle; cursor: zoom-in; }
+.md-media-video .md-media { margin-right: 0; }
+.md-media-video { margin-right: 6px; }
+.md-media-play {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 30px; height: 30px; border-radius: 50%; pointer-events: none;
+  display: flex; align-items: center; justify-content: center; padding-left: 2px;
+  background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 13px;
+}
+.md-media-missing {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px;
+  background: var(--panel-2); border-radius: 4px; padding: 1px 4px; color: var(--muted);
+  text-decoration: line-through;
+}
 /* Tables scroll inside their own wrapper; `min-width: 0` lets the flex column
    shrink it below the table's width instead of growing the whole panel. */
 .md-table-wrap { max-width: 100%; min-width: 0; overflow-x: auto; }

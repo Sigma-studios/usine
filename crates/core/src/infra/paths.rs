@@ -51,6 +51,13 @@ pub fn attachments_dir(card_id: Uuid) -> PathBuf {
     data_dir().join("attachments").join(card_id.to_string())
 }
 
+/// Where agents save media (screenshots, recordings) they embed in their
+/// output for one card, session or PR review. Outside every repo, like
+/// [`attachments_dir`], so it is never committed.
+pub fn media_dir(owner: Uuid) -> PathBuf {
+    data_dir().join("media").join(owner.to_string())
+}
+
 /// The user-facing name of a stored attachment. Files land in
 /// [`attachments_dir`] as `<8 hex>-<original>` (the prefix keeps names unique);
 /// this strips the prefix back off. Falls back to the full file name for
@@ -136,6 +143,7 @@ mod tests {
         assert_eq!(worktrees_root(), tmp.join("worktrees"));
         let id = Uuid::nil();
         assert!(attachments_dir(id).starts_with(&tmp));
+        assert_eq!(media_dir(id), tmp.join("media").join(id.to_string()));
 
         // Empty counts as unset.
         std::env::set_var("USINE_DATA_DIR", "");

@@ -18,10 +18,10 @@ use crate::ui::confirm::{
     request_confirm, request_confirm_with_note, ConfirmAction, ConfirmRequest,
 };
 use crate::ui::detail::{
-    attach_from_clipboard, image_mime, paste_pending, AttachButton, AttachmentChips,
-    AttachmentPreview, InterventionPanel,
+    attach_from_clipboard, paste_pending, AttachButton, AttachmentChips, InterventionPanel,
 };
 use crate::ui::drafts;
+use crate::ui::media::{open_media_preview, MediaItem};
 use crate::ui::widgets::{model_label, provider_value, ArtifactText};
 use crate::ui::{Panel, PanelResizer};
 
@@ -691,7 +691,6 @@ fn QueuedTurns(session_id: Uuid, turns: Vec<SessionTurn>, running: bool) -> Elem
 /// sent file can't be taken back.
 #[component]
 fn TurnAttachments(paths: Vec<PathBuf>) -> Element {
-    let mut preview = use_signal(|| None::<PathBuf>);
     if paths.is_empty() {
         return rsx! {};
     }
@@ -701,17 +700,18 @@ fn TurnAttachments(paths: Vec<PathBuf>) -> Element {
                 {
                     let label = usine_core::infra::paths::attachment_label(&path);
                     let exists = path.exists();
-                    let is_image = exists && image_mime(&path).is_some();
-                    let to_preview = path.clone();
+                    let preview = exists
+                        .then(|| MediaItem::local(path.clone(), label.clone()))
+                        .flatten();
                     let to_reveal = path.clone();
                     let to_open = path.clone();
                     rsx! {
                         span { key: "{path.display()}", class: if exists { "chip" } else { "chip missing" },
-                            if is_image {
+                            if let Some(item) = preview {
                                 span {
                                     class: "chip-label clickable",
                                     title: "Preview",
-                                    onclick: move |_| preview.set(Some(to_preview.clone())),
+                                    onclick: move |_| open_media_preview(item.clone()),
                                     "{label}"
                                 }
                             } else if exists {
@@ -736,9 +736,6 @@ fn TurnAttachments(paths: Vec<PathBuf>) -> Element {
                     }
                 }
             }
-        }
-        if let Some(path) = preview() {
-            AttachmentPreview { path, on_close: move |_| preview.set(None) }
         }
     }
 }

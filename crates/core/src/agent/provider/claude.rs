@@ -24,6 +24,7 @@ use tokio::time::{sleep_until, timeout, Instant};
 
 use crate::agent::block;
 use crate::agent::events::{AgentEvent, RunControl};
+use crate::agent::media::{media_instruction, MEDIA_DIR_ENV};
 use crate::domain::model::{supported_efforts, Provider, Usage};
 use crate::domain::session::{strip_status_lines, BgTaskStatus, TaskEvent};
 use crate::error::{CoreError, Result};
@@ -96,9 +97,22 @@ pub fn build_args(cfg: &RunConfig) -> Vec<String> {
             "--input-format".into(),
             "stream-json".into(),
             "--replay-user-messages".into(),
-            "--append-system-prompt".into(),
-            SESSION_STATUS_PROMPT.into(),
         ]);
+    }
+
+    // One appended system prompt, whatever goes in it: the session status
+    // protocol and/or how to embed media (see `agent::media`). Also ahead of
+    // `--disallowedTools`.
+    let mut system = Vec::new();
+    if cfg.mode.is_session() {
+        system.push(SESSION_STATUS_PROMPT.to_string());
+    }
+    if let Some(dir) = &cfg.media_dir {
+        system.push(media_instruction(dir, cfg.mode.can_write()));
+    }
+    if !system.is_empty() {
+        args.push("--append-system-prompt".into());
+        args.push(system.join("\n\n"));
     }
 
     // Single-turn guard: deny the tools that let the agent spawn background work
@@ -163,6 +177,10 @@ pub fn build_args(cfg: &RunConfig) -> Vec<String> {
 /// can never silently bill credits.
 fn cli_env(cfg: &RunConfig) -> CliEnv {
     let mut env = CliEnv::default();
+    if let Some(dir) = &cfg.media_dir {
+        env.set
+            .push((MEDIA_DIR_ENV, dir.to_string_lossy().into_owned()));
+    }
     if cfg.mode.is_session() {
         env.set.push((
             "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
@@ -208,6 +226,10 @@ impl AgentProvider for ClaudeProvider {
             args.push(cfg.full_prompt());
         }
 
+        if let Some(dir) = &cfg.media_dir {
+            // Best effort: a missing folder only costs the agent a mkdir.
+            let _ = std::fs::create_dir_all(dir);
+        }
         let env = cli_env(&cfg);
         let mut command = Command::new("claude");
         for name in &env.remove {
@@ -1271,6 +1293,7 @@ mod tests {
             resume_session: None,
             attachments: Vec::new(),
             claude_auth: Default::default(),
+            media_dir: None,
         }
     }
 
@@ -1445,10 +1468,62 @@ mod tests {
             assert!(at("--input-format") < at("--disallowedTools"));
             assert!(at("--append-system-prompt") < at("--"));
         }
-        // Card runs keep the prompt on argv and get no status instruction.
+        // Card runs keep the prompt on argv and get no status instruction —
+        // and no appended system prompt at all without a media folder.
         let args = build_args(&cfg(RunMode::Implement));
         assert!(!args.contains(&"--input-format".to_string()));
         assert!(!args.contains(&"--append-system-prompt".to_string()));
+    }
+
+    #[test]
+    fn a_media_folder_adds_one_system_prompt_in_every_mode() {
+        let dir = std::path::PathBuf::from("/data/media/card");
+        for mode in [
+            RunMode::Plan,
+            RunMode::Implement,
+            RunMode::ApplyFixes,
+            RunMode::Review,
+            RunMode::Triage,
+            RunMode::Question,
+            RunMode::Investigate,
+            RunMode::SessionFull,
+            RunMode::SessionReadOnly,
+        ] {
+            let mut c = cfg(mode);
+            c.media_dir = Some(dir.clone());
+            let args = build_args(&c);
+            assert_eq!(
+                args.iter()
+                    .filter(|a| *a == "--append-system-prompt")
+                    .count(),
+                1,
+                "{mode:?}"
+            );
+            let system = pair(&args, "--append-system-prompt").unwrap();
+            assert_eq!(
+                system,
+                {
+                    let media = media_instruction(&dir, mode.can_write());
+                    if mode.is_session() {
+                        format!("{SESSION_STATUS_PROMPT}\n\n{media}")
+                    } else {
+                        media
+                    }
+                },
+                "{mode:?}"
+            );
+            assert_eq!(system.contains("/data/media/card"), mode.can_write());
+            let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+            assert!(at("--append-system-prompt") < at("--disallowedTools"));
+            assert_eq!(
+                cli_env(&c)
+                    .set
+                    .iter()
+                    .find(|(k, _)| *k == MEDIA_DIR_ENV)
+                    .map(|(_, v)| v.as_str()),
+                Some("/data/media/card")
+            );
+        }
     }
 
     /// The prompt is appended by `start`, so argv must end with `--`: a

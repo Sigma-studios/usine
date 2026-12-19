@@ -20,6 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::agent::events::{AgentEvent, RunControl};
+use crate::agent::media::{media_instruction, MEDIA_DIR_ENV};
 use crate::domain::model::{supported_efforts, Provider};
 use crate::error::{CoreError, Result};
 use crate::infra::process::{kill_tree, track_agent};
@@ -95,6 +96,15 @@ pub fn build_args(cfg: &RunConfig) -> Vec<String> {
             }
             _ => {}
         }
+        // `exec resume` has no `--add-dir`; the same writable root goes
+        // through the config override instead.
+        if let Some(dir) = writable_media_dir(cfg) {
+            args.push("-c".into());
+            args.push(format!(
+                "sandbox_workspace_write.writable_roots=[{}]",
+                toml_string(&dir.to_string_lossy())
+            ));
+        }
         args.extend(image_args);
         args.push("--".into());
         args.push(session.clone());
@@ -155,9 +165,49 @@ pub fn build_args(cfg: &RunConfig) -> Vec<String> {
         }
     }
 
+    // The media folder sits outside the workspace; a write run saves its
+    // screenshots there, so the sandbox has to allow it.
+    if let Some(dir) = writable_media_dir(cfg) {
+        args.push("--add-dir".into());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+
     args.extend(image_args);
     args.push("--".into());
     args
+}
+
+/// The media folder, for the modes that may write into it.
+fn writable_media_dir(cfg: &RunConfig) -> Option<&Path> {
+    cfg.media_dir.as_deref().filter(|_| cfg.mode.can_write())
+}
+
+/// A TOML basic string (same escaping as JSON for what a path can hold).
+fn toml_string(s: &str) -> String {
+    let mut out = String::from('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The prompt as sent: the task, plus how to embed media when the run has a
+/// media folder (Claude gets that as a system prompt instead).
+fn prompt_text(cfg: &RunConfig) -> String {
+    let prompt = cfg.full_prompt();
+    match &cfg.media_dir {
+        Some(dir) => format!(
+            "{prompt}\n\n{}",
+            media_instruction(dir, cfg.mode.can_write())
+        ),
+        None => prompt,
+    }
 }
 
 /// For a git *worktree* checkout, resolve the main repository's `.git`
@@ -205,9 +255,14 @@ impl AgentProvider for CodexProvider {
 
     async fn start(&self, cfg: RunConfig) -> Result<RunHandle> {
         let mut args = build_args(&cfg);
-        args.push(cfg.full_prompt());
+        args.push(prompt_text(&cfg));
 
         let mut command = Command::new("codex");
+        if let Some(dir) = &cfg.media_dir {
+            // Best effort: a missing folder only costs the agent a mkdir.
+            let _ = std::fs::create_dir_all(dir);
+            command.env(MEDIA_DIR_ENV, dir);
+        }
         command
             .args(&args)
             .current_dir(&cfg.project_dir)
@@ -359,6 +414,7 @@ mod tests {
             resume_session: None,
             attachments: Vec::new(),
             claude_auth: Default::default(),
+            media_dir: None,
         }
     }
 
@@ -417,6 +473,61 @@ mod tests {
         let ro = build_args(&cfg(RunMode::SessionReadOnly, Effort::Medium));
         assert!(ro.windows(2).any(|w| w == ["--sandbox", "read-only"]));
         assert_eq!(ro.last().map(String::as_str), Some("--"));
+    }
+
+    #[test]
+    fn write_modes_may_write_the_media_folder() {
+        let dir = PathBuf::from("/data/media/x");
+        for mode in [
+            RunMode::Implement,
+            RunMode::ApplyFixes,
+            RunMode::SessionFull,
+        ] {
+            let mut c = cfg(mode, Effort::Medium);
+            c.media_dir = Some(dir.clone());
+            let args = build_args(&c);
+            assert!(
+                args.windows(2).any(|w| w == ["--add-dir", "/data/media/x"]),
+                "{mode:?}: {args:?}"
+            );
+            assert_eq!(args.last().map(String::as_str), Some("--"));
+            // Resume has no `--add-dir`: the root rides a config override.
+            c.resume_session = Some("thread-1".into());
+            let resumed = build_args(&c);
+            assert!(!resumed.contains(&"--add-dir".to_string()));
+            assert!(
+                resumed.windows(2).any(|w| w
+                    == [
+                        "-c",
+                        "sandbox_workspace_write.writable_roots=[\"/data/media/x\"]"
+                    ]),
+                "{mode:?}: {resumed:?}"
+            );
+            assert!(prompt_text(&c).contains("/data/media/x"));
+        }
+        for mode in [
+            RunMode::Plan,
+            RunMode::Review,
+            RunMode::Triage,
+            RunMode::Question,
+            RunMode::Investigate,
+            RunMode::SessionReadOnly,
+        ] {
+            let mut c = cfg(mode, Effort::Medium);
+            c.media_dir = Some(dir.clone());
+            let args = build_args(&c);
+            assert!(
+                !args.iter().any(|a| a.contains("/data/media/x")),
+                "{mode:?}"
+            );
+            // Still told how to embed, but not invited to write.
+            let prompt = prompt_text(&c);
+            assert!(prompt.contains("![short caption](target)"), "{mode:?}");
+            assert!(!prompt.contains("/data/media/x"), "{mode:?}");
+        }
+        // No folder, no note.
+        let c = cfg(RunMode::Implement, Effort::Medium);
+        assert_eq!(prompt_text(&c), c.full_prompt());
     }
 
     #[test]
@@ -580,6 +691,7 @@ mod tests {
             resume_session: None,
             attachments: Vec::new(),
             claude_auth: Default::default(),
+            media_dir: None,
         };
         let effort_arg = |args: &[String]| {
             args.iter()

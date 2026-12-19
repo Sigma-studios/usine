@@ -32,6 +32,7 @@ async fn sim_result(mode: RunMode) -> String {
             resume_session: None,
             attachments: Vec::new(),
             claude_auth: Default::default(),
+            media_dir: None,
         })
         .await
         .expect("the sim provider always starts");

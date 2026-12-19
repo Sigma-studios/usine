@@ -489,6 +489,7 @@ impl Executor {
             resume_session,
             attachments,
             claude_auth: claude_auth.clone(),
+            media_dir: Some(crate::infra::paths::media_dir(card.id)),
         };
 
         let provider = self.providers.make(card.config.provider);

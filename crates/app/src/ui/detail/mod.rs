@@ -38,10 +38,7 @@ use done::{DonePanel, OutcomeArtifacts};
 use edit::{Attachments, ConfigForm, EditableTask};
 // Shared with the sessions panel, which attaches files to its messages the
 // same way.
-pub(crate) use edit::{
-    attach_from_clipboard, image_mime, paste_pending, AttachButton, AttachmentChips,
-    AttachmentPreview,
-};
+pub(crate) use edit::{attach_from_clipboard, paste_pending, AttachButton, AttachmentChips};
 use fixes::FixSelection;
 use nothing::NothingToDoPanel;
 use plan::PlanApproval;

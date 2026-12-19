@@ -588,6 +588,7 @@ impl Executor {
         self.store.delete_session(id)?;
         // The managed copies only — never the session's folder.
         let _ = std::fs::remove_dir_all(crate::infra::paths::attachments_dir(id));
+        let _ = std::fs::remove_dir_all(crate::infra::paths::media_dir(id));
         let _ = self
             .evt_tx
             .unbounded_send(ExecutorEvent::session_deleted(id));
@@ -648,6 +649,7 @@ impl Executor {
             resume_session: resume.clone(),
             attachments: input.attachments.clone(),
             claude_auth: claude_auth.clone(),
+            media_dir: Some(crate::infra::paths::media_dir(id)),
         };
         if resume.is_some() {
             transcript(

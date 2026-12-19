@@ -469,6 +469,9 @@ fn MdLine(line: String, on_path: Option<EventHandler<String>>) -> Element {
                     },
                     None => rsx! { span { key: "{i}", class: "md-path", "{t}" } },
                 },
+                MdInline::Media { alt, target } => rsx! {
+                    crate::ui::media::MediaThumb { key: "{i}", alt, target }
+                },
             }
         }
     }
@@ -887,10 +890,17 @@ enum MdInline {
         url: String,
     },
     Path(String),
+    /// An explicit `![alt](target)` embed — local path, `file://` or `http(s)`.
+    /// Resolved (and possibly shown as "missing") at render time.
+    Media {
+        alt: String,
+        target: String,
+    },
 }
 
 /// Split a line into inline runs: backticked code, `**bold**`, `*em*` /
-/// `_em_`, `~~strike~~`, `[links](https://…)` and file references. Anything
+/// `_em_`, `~~strike~~`, `![media](…)`, `[links](https://…)` and file
+/// references. Anything
 /// unmatched — including a stray backtick or asterisk — stays literal text.
 fn md_inline(line: &str) -> Vec<MdInline> {
     let mut out = Vec::new();
@@ -939,6 +949,17 @@ fn md_inline(line: &str) -> Vec<MdInline> {
             push_plain(&mut out, &mut plain);
             out.push(MdInline::Em(inner.to_string()));
             i += used;
+            continue;
+        }
+        if let Some((alt, target, used)) =
+            rest.strip_prefix('!').and_then(|r| bracket_target(r, true))
+        {
+            push_plain(&mut out, &mut plain);
+            out.push(MdInline::Media {
+                alt: alt.to_string(),
+                target: target.to_string(),
+            });
+            i += 1 + used;
             continue;
         }
         if let Some((label, url, used)) = link(rest) {
@@ -1014,6 +1035,12 @@ fn find_outside_code(s: &str, mut from: usize, delim: &str) -> Option<usize> {
 
 /// `[label](url)` at the start of `rest`: label, url, and the bytes consumed.
 fn link(rest: &str) -> Option<(&str, &str, usize)> {
+    bracket_target(rest, false)
+}
+
+/// `[label](target)` at the start of `rest`; `empty_label` admits `[](x)`,
+/// which an image embed may legitimately use.
+fn bracket_target(rest: &str, empty_label: bool) -> Option<(&str, &str, usize)> {
     let body = rest.strip_prefix('[')?;
     let close = body.find(']')?;
     let label = &body[..close];
@@ -1033,11 +1060,8 @@ fn link(rest: &str) -> Option<(&str, &str, usize)> {
         _ => None,
     })?;
     let url = &target[..end];
-    (!label.is_empty() && !url.is_empty() && !url.contains(char::is_whitespace)).then_some((
-        label,
-        url,
-        1 + close + 2 + end + 1,
-    ))
+    ((empty_label || !label.is_empty()) && !url.is_empty() && !url.contains(char::is_whitespace))
+        .then_some((label, url, 1 + close + 2 + end + 1))
 }
 
 /// Flush accumulated plain text, pulling `path:line` references out of it.
@@ -1311,6 +1335,64 @@ mod md_tests {
             md_inline("a ` b"),
             vec![MdInline::Text("a ` b".into())],
             "an unclosed backtick must not eat the line"
+        );
+    }
+
+    fn media(alt: &str, target: &str) -> MdInline {
+        MdInline::Media {
+            alt: alt.into(),
+            target: target.into(),
+        }
+    }
+
+    #[test]
+    fn image_embeds_parse_local_and_remote() {
+        assert_eq!(
+            md_inline("![shot](/tmp/a.png)"),
+            vec![media("shot", "/tmp/a.png")]
+        );
+        assert_eq!(
+            md_inline("![](https://x.dev/a.png?s=2)"),
+            vec![media("", "https://x.dev/a.png?s=2")]
+        );
+        assert_eq!(
+            md_inline("before ![a](~/v.mp4) after"),
+            vec![
+                MdInline::Text("before ".into()),
+                media("a", "~/v.mp4"),
+                MdInline::Text(" after".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn embeds_in_code_and_lookalikes_stay_what_they_are() {
+        assert_eq!(
+            md_inline("`![a](/tmp/a.png)`"),
+            vec![MdInline::Code("![a](/tmp/a.png)".into())]
+        );
+        // `!` then a space before a link: still an ordinary link.
+        assert_eq!(
+            md_inline("wow! [docs](https://x.dev)"),
+            vec![
+                MdInline::Text("wow! ".into()),
+                MdInline::Link {
+                    label: "docs".into(),
+                    url: "https://x.dev".into()
+                },
+            ]
+        );
+        // Unclosed: literal.
+        assert!(md_inline("![a](/tmp/a.png")
+            .iter()
+            .all(|s| !matches!(s, MdInline::Media { .. })));
+        // A bare path is a path chip, never a thumbnail.
+        assert_eq!(
+            md_inline("see /tmp/a.png"),
+            vec![
+                MdInline::Text("see ".into()),
+                MdInline::Path("/tmp/a.png".into()),
+            ]
         );
     }
 
@@ -1633,6 +1715,7 @@ mod md_fuzz_tests {
                     | MdInline::Strike(t)
                     | MdInline::Path(t) => t,
                     MdInline::Link { label, .. } => label,
+                    MdInline::Media { alt, .. } => alt,
                 })
                 .collect();
             let stripped: String = case

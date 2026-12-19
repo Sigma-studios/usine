@@ -848,6 +848,7 @@ impl Executor {
             resume_session: resume,
             attachments: Vec::new(),
             claude_auth: claude_auth.clone(),
+            media_dir: Some(crate::infra::paths::media_dir(task.id)),
         };
         self.review_progress(task.id, "Reviewing the changes…");
         let provider = self.providers.make(settings.default_provider);
@@ -1223,6 +1224,7 @@ impl Executor {
             resume_session: resume,
             attachments: Vec::new(),
             claude_auth: claude_auth.clone(),
+            media_dir: Some(crate::infra::paths::media_dir(task.id)),
         };
         self.review_progress(task.id, "Fixing the comments you took on…");
         let provider = self.providers.make(settings.default_provider);
@@ -1656,6 +1658,8 @@ impl Executor {
             }
         }
         self.store.delete_review_task(review_id)?;
+        // Best-effort: the screenshots its runs saved (`RunConfig::media_dir`).
+        let _ = std::fs::remove_dir_all(crate::infra::paths::media_dir(review_id));
         if let Some(task) = task {
             let tasks = self.store.list_review_tasks_for_project(task.project_id)?;
             let _ = self

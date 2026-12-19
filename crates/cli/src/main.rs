@@ -831,6 +831,7 @@ async fn real_plan(dir: PathBuf, task: String) -> anyhow::Result<()> {
         resume_session: None,
         attachments: Vec::new(),
         claude_auth: Default::default(),
+        media_dir: None,
     };
 
     let handle = ClaudeProvider.start(cfg).await?;

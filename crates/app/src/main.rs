@@ -34,8 +34,8 @@ use state::AppState;
 use toast::ToastHost;
 use ui::{
     AdoptDialogHost, BoardArea, CardMenuHost, ConfirmHost, DbHealthBanner, DetailArea,
-    DiffDialogHost, NewCardHost, NewSessionHost, PanelResizeHost, ProjectSettingsModal, SearchHost,
-    SettingsModal, ShortcutHost, Sidebar, UsageBar,
+    DiffDialogHost, MediaPreviewHost, NewCardHost, NewSessionHost, PanelResizeHost,
+    ProjectSettingsModal, SearchHost, SettingsModal, ShortcutHost, Sidebar, UsageBar,
 };
 
 const CSS: &str = include_str!("style.css");
@@ -113,7 +113,13 @@ fn main() {
         .with_close_behaviour(dioxus::desktop::WindowCloseBehaviour::WindowStays)
         // Its GDK_BACKEND=x11 leaks into every child; we set the WebKit half
         // ourselves — see `disable_webkit_dmabuf_on_wayland`.
-        .with_disable_dma_buf_on_wayland(false);
+        .with_disable_dma_buf_on_wayland(false)
+        // Local files embedded in agent output (`![…](/abs/path.png)`) and
+        // attachment previews — only paths the renderer registered.
+        .with_asynchronous_custom_protocol(ui::media::SCHEME, ui::media::serve)
+        // Remote media embeds go out without a Referer (`<video>` has no
+        // per-element `referrerpolicy`, so it has to be document-wide).
+        .with_custom_head(ui::media::REFERRER_META.to_string());
     // Dioxus builds a default "Window / Edit" menu bar for every platform. On
     // macOS that lives in the system menu bar and carries the standard
     // Cmd+C/V/Q shortcuts, so it stays — as our copy, whose Quit goes through
@@ -639,6 +645,7 @@ fn App() -> Element {
         ShortcutHost {}
         CardMenuHost {}
         ConfirmHost {}
+        MediaPreviewHost {}
         AdoptDialogHost {}
         NewCardHost {}
         NewSessionHost {}

@@ -66,6 +66,15 @@ impl RunMode {
         )
     }
 
+    /// Whether the agent may write files in this mode (a card's implement /
+    /// fix runs and full-access sessions); every other mode is read-only.
+    pub fn can_write(&self) -> bool {
+        matches!(
+            self,
+            RunMode::Implement | RunMode::ApplyFixes | RunMode::SessionFull
+        )
+    }
+
     /// Whether this is a one-off session turn (see [`RunMode::SessionFull`]).
     pub fn is_session(&self) -> bool {
         matches!(self, RunMode::SessionFull | RunMode::SessionReadOnly)
@@ -113,6 +122,11 @@ pub struct RunConfig {
     pub attachments: Vec<PathBuf>,
     /// How a Claude run is billed (ignored by Codex and the simulator).
     pub claude_auth: ClaudeAuth,
+    /// Where the agent saves media it embeds in its output (`![…](path)`),
+    /// owned by the card / session / review (`paths::media_dir`). When set,
+    /// the provider creates it, exports it as `$USINE_MEDIA_DIR` and tells the
+    /// agent how to embed (`agent::media`).
+    pub media_dir: Option<PathBuf>,
 }
 
 /// How a Claude run authenticates, which decides what it bills against.

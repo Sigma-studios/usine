@@ -30,6 +30,7 @@
 //! finalizers stop it (`reap_idle_preview`), tearing the worktree's isolated
 //! infra down with it.
 
+use crate::agent::media::MEDIA_DIR_ENV;
 use crate::domain::config::OPEN_PATH_PLACEHOLDER;
 use crate::domain::model::PreviewUrl;
 
@@ -184,7 +185,7 @@ fn seed_data(scenario: ScenarioSupport) -> String {
 /// exists.
 #[cfg(target_os = "macos")]
 const PLATFORM_CAPTURE: &str = "On this machine (macOS): `screencapture -l <window-id>` to a \
-     temporary png, resolving the window id first (e.g. via `osascript` or `GetWindowID`).";
+     png, resolving the window id first (e.g. via `osascript` or `GetWindowID`).";
 #[cfg(target_os = "linux")]
 const PLATFORM_CAPTURE: &str = "On this machine (Linux) it depends on the session: under \
      X11/XWayland, resolve the window with `xdotool search --name` and capture just it with \
@@ -194,6 +195,17 @@ const PLATFORM_CAPTURE: &str = "On this machine (Linux) it depends on the sessio
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const PLATFORM_CAPTURE: &str = "On this machine (Windows): capture the window's rect via \
      PowerShell (`GetWindowRect` plus `Graphics.CopyFromScreen`), never the whole desktop.";
+
+/// Where a screenshot taken with the platform tool goes, and what becomes of
+/// it: the media folder is outside the worktree (finalize's `git add -A` never
+/// sees it) and the reader is shown the image (see [`crate::agent::media`]).
+const SAVE_SHOT: &str = "Save the png under `$USINE_MEDIA_DIR` (outside the worktree, so it is \
+     never committed) and embed the screenshot that shows the change working in your report \
+     with `![…](<absolute path>)`.";
+
+/// The embed half of [`SAVE_SHOT`], for the configured command.
+const EMBED_SHOT: &str = "Embed the screenshot that shows the change working in your report \
+     with `![…](<absolute path>)`";
 
 /// The configured screenshot command, spelled out for the agent: where the
 /// destination path goes (including when the template has no
@@ -205,10 +217,11 @@ const PLATFORM_CAPTURE: &str = "On this machine (Windows): capture the window's 
 /// the only guard.
 fn configured_capture(cmd: &str) -> String {
     format!(
-        "run `{cmd}` with `{OPEN_PATH_PLACEHOLDER}` replaced by a .png path outside the worktree \
-         (e.g. under `$TMPDIR`) — if the command has no `{OPEN_PATH_PLACEHOLDER}`, pass that path \
-         as its last argument instead — then read that image. Do not write it inside the worktree: \
-         it would be swept into the commit"
+        "run `{cmd}` with `{OPEN_PATH_PLACEHOLDER}` replaced by a .png path under \
+         `${MEDIA_DIR_ENV}` (outside the worktree, so it is never committed) — if the command has \
+         no `{OPEN_PATH_PLACEHOLDER}`, pass that path as its last argument instead — then read \
+         that image. Do not write it inside the worktree: it would be swept into the commit. \
+         {EMBED_SHOT}"
     )
 }
 
@@ -252,7 +265,7 @@ fn observation_route(has_ports: bool, screenshot: Option<&str>) -> String {
             "This project provides the command for it: {}.",
             configured_capture(cmd)
         ),
-        None => PLATFORM_CAPTURE.to_string(),
+        None => format!("{PLATFORM_CAPTURE} {SAVE_SHOT}"),
     };
     format!(
         "The app has no declared URLs — it runs as a windowed program. After implementing, if the \
@@ -365,9 +378,20 @@ mod tests {
             ),
         ] {
             assert!(s.contains("outside the worktree"));
-            assert!(s.contains("$TMPDIR"));
+            assert!(s.contains("$USINE_MEDIA_DIR"));
+            assert!(s.contains("![…](<absolute path>)"));
             assert!(s.contains("as its last argument"));
         }
+    }
+
+    /// Without a configured command, the platform tool's screenshot still goes
+    /// to the media folder and gets embedded.
+    #[test]
+    fn platform_capture_saves_to_the_media_folder() {
+        let s = testing_instruction("cargo run", false, None, ScenarioSupport::Unavailable);
+        assert!(s.contains("$USINE_MEDIA_DIR"));
+        assert!(s.contains("never committed"));
+        assert!(s.contains("![…](<absolute path>)"));
     }
 
     #[test]

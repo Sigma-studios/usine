@@ -892,8 +892,9 @@ impl Executor {
                     }
                 }
                 self.store.delete_card(card_id)?;
-                // Best-effort: drop the card's attachment files too.
+                // Best-effort: drop the card's attachment and media files too.
                 let _ = std::fs::remove_dir_all(crate::infra::paths::attachments_dir(card_id));
+                let _ = std::fs::remove_dir_all(crate::infra::paths::media_dir(card_id));
                 let _ = self
                     .evt_tx
                     .unbounded_send(ExecutorEvent::card_removed(card_id));
