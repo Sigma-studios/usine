@@ -254,20 +254,8 @@ pub(super) fn WorkSection(
     let open = manual().unwrap_or(live);
 
     let work = work.read();
-    let newest = work.items.last().map(|it| it.idx);
-    // While the agent works, follow new lines — only when the reader is
-    // already at the bottom: someone scrolled up stays where they are.
-    use_effect(use_reactive!(|newest, live| {
-        if newest.is_none() || !live {
-            return;
-        }
-        dioxus::document::eval(&format!(
-            "setTimeout(function(){{var end=document.getElementById('session-end-{id}');if(!end)return;\
-             var body=end.closest('.detail-body');if(!body)return;\
-             var gap=end.getBoundingClientRect().top-body.getBoundingClientRect().bottom;\
-             if(gap<120)end.scrollIntoView({{block:'end'}});}},0);"
-        ));
-    }));
+    // Following new lines is the conversation's job (`follow_js` in
+    // `detail.rs`): it watches the turns' height, this block included.
     if is_trivial(&work.items) {
         return rsx! {};
     }

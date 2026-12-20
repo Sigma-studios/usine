@@ -1481,7 +1481,9 @@ button.change-path.link:hover { color: var(--accent); text-decoration: underline
 .session-row .proj-action.unblock { color: var(--amber); opacity: 1; }
 .session-row .proj-action.unblock:hover { color: var(--amber); background: var(--amber-wash-hover); }
 
-.session-detail .detail-body { gap: 12px; }
+/* `overflow-anchor: none`: the session's follow controller owns scrollTop
+   (see `follow_js`); browser scroll anchoring would fight it. */
+.session-detail .detail-body { gap: 12px; overflow-anchor: none; }
 .session-folder-row { display: flex; align-items: center; gap: 6px; margin: 4px 0 6px; font-size: 12px; }
 .session-folder-path {
   flex: 1; min-width: 0; color: var(--muted);

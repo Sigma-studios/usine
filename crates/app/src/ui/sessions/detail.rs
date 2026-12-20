@@ -344,15 +344,19 @@ fn Conversation(session: Session) -> Element {
     let now = usine_core::now_millis();
     let bounds = section_bounds(&session.turns);
     let last_bound = bounds.len().checked_sub(1);
+    // A new turn (or opening the session) jumps to the end; the follow
+    // controller then keeps it pinned through every height change.
     use_effect(use_reactive!(|n| {
         let _ = n;
         dioxus::document::eval(&format!(
-            "setTimeout(function(){{var el=document.getElementById('session-end-{id}');\
-             if(el)el.scrollIntoView({{block:'end'}});}},0);"
+            "setTimeout(function(){{{}\
+             var t=document.getElementById('session-turns-{id}');\
+             var b=t&&t.closest('.detail-body');if(b&&b._follow)b._follow.settle(true);}},0);",
+            follow_js(id)
         ));
     }));
     rsx! {
-        div { class: "session-turns",
+        div { id: "session-turns-{id}", class: "session-turns",
             for (i , turn) in session.turns.iter().enumerate() {
                 {
                     let work_folder = folder.clone();
@@ -480,9 +484,60 @@ fn Conversation(session: Session) -> Element {
                     running: matches!(session.status, SessionStatus::Running | SessionStatus::NeedsAnswer(_)),
                 }
             }
-            div { id: "session-end-{id}" }
         }
     }
+}
+
+/// Installs (once per scroll container) the controller that keeps a session's
+/// conversation pinned to its bottom. It sets `.detail-body`'s `scrollTop`
+/// directly — `scrollIntoView` would also scroll the `overflow: hidden` window —
+/// and re-settles whenever the turns or the panel change height: a Working
+/// block folding when a run ends, the footer swapping to the question panel,
+/// the composer being resized.
+///
+/// - Following only applies while the reader is within 120px of the bottom;
+///   otherwise a settle just clamps a now-too-large `scrollTop`.
+/// - Only the reader's own scrolls change that: the scroll event a settle's
+///   own write fires (a frame later, maybe after more content landed) is
+///   skipped.
+/// - Growth the reader causes — clicking inside the turns to open a Working
+///   block, "show all", a notice — is not followed: the clicked header stays
+///   put, and following resumes only if the reader is still near the bottom.
+/// - A settle writes nothing when nothing moved; a programmatic write cancels
+///   a smooth/touchpad scroll in progress. When the scroll range shrank (or the
+///   position had to be clamped) it steps 1px short first: WebKitGTK can keep
+///   painting a stale offset then (a blank gap, the last message cut at the
+///   top, no scrolling), and a real scroll change forces the repaint.
+///
+/// Re-running it for another session's turns (same panel) re-targets the
+/// observer.
+fn follow_js(id: Uuid) -> String {
+    format!(
+        "(function(){{\
+         var turns=document.getElementById('session-turns-{id}');if(!turns)return;\
+         var body=turns.closest('.detail-body');if(!body)return;\
+         var f=body._follow;\
+         if(f){{if(f.turns!==turns){{f.ro.unobserve(f.turns);f.turns=turns;f.ro.observe(turns);}}return;}}\
+         f=body._follow={{stick:true,turns:turns,max:0,wrote:-1,userAt:-1e9}};\
+         var gap=function(){{return body.scrollHeight-body.scrollTop-body.clientHeight;}};\
+         var put=function(t){{body.scrollTop=t;f.wrote=t;}};\
+         f.settle=function(force){{if(force)f.stick=true;\
+         var max=Math.max(0,body.scrollHeight-body.clientHeight),cur=body.scrollTop;\
+         var shrank=max<f.max;f.max=max;\
+         var user=!force&&performance.now()-f.userAt<600;\
+         var t=f.stick&&!user?max:Math.min(cur,max);\
+         if(force||shrank||cur>max){{if(t>0)body.scrollTop=t-1;put(t);}}\
+         else if(Math.abs(t-cur)>=1)put(t);\
+         if(user)f.stick=gap()<120;}};\
+         body.addEventListener('scroll',function(){{\
+         var own=f.wrote>=0&&Math.abs(body.scrollTop-f.wrote)<1;f.wrote=-1;\
+         if(!own)f.stick=gap()<120;}},{{passive:true}});\
+         body.addEventListener('click',function(e){{\
+         if(e.target.closest&&e.target.closest('.session-turns'))f.userAt=performance.now();}},true);\
+         f.ro=new ResizeObserver(function(){{requestAnimationFrame(function(){{f.settle(false);}});}});\
+         f.ro.observe(turns);f.ro.observe(body);f.settle(true);\
+         }})();"
+    )
 }
 
 /// When a turn happened, in local time; the full date and seconds on hover.
