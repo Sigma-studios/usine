@@ -9,11 +9,12 @@ use super::dropdown::{Dropdown, DropdownItem};
 /// Selectable model ids per provider.
 pub(crate) fn models_for(provider: Provider) -> &'static [&'static str] {
     match provider {
-        // The bare aliases track whatever Claude Code points them at today
-        // (`opus` resolves to Opus 5.5, `fable` to Fable 5.1); the pinned ids
-        // beside them stay on that exact version when the alias moves on.
+        // The bare aliases (`opus`, `sonnet`, `fable`, …) track whatever
+        // Claude Code currently points them at; the pinned ids beside them stay
+        // on that exact version when the alias moves on.
         Provider::Claude => &[
             "opus",
+            "claude-opus-5-6",
             "claude-opus-5-5",
             "claude-opus-5",
             "sonnet",
@@ -39,6 +40,7 @@ pub(crate) fn models_for(provider: Provider) -> &'static [&'static str] {
 /// aliases, the Codex ids) print as-is.
 pub(crate) fn model_label(model: &str) -> &str {
     match model {
+        "claude-opus-5-6" => "opus 5.6",
         "claude-opus-5-5" => "opus 5.5",
         "claude-opus-5" => "opus 5",
         "claude-fable-5-1" => "fable 5.1",
@@ -229,9 +231,10 @@ mod tests {
     fn claude_picker_pins_versions_while_keeping_the_aliases() {
         let models = models_for(Provider::Claude);
         assert!(models.contains(&"claude-fable-5-1"));
-        // Opus 5.5 is what the `opus` alias resolves to today; pinning it lets a
-        // card stay on this version once the alias moves to the next Opus, and
-        // `claude-opus-5` keeps the previous one reachable.
+        // Opus 5.6 is the newest pinned Opus; pinning it lets a card stay on
+        // this version once the alias moves to the next Opus, while
+        // `claude-opus-5-5` and `claude-opus-5` keep the previous ones reachable.
+        assert!(models.contains(&"claude-opus-5-6"));
         assert!(models.contains(&"claude-opus-5-5"));
         assert!(models.contains(&"claude-opus-5"));
         // Dropping the bare aliases would strand cards already configured on
@@ -244,6 +247,7 @@ mod tests {
     #[test]
     fn only_the_pinned_ids_get_a_friendlier_label() {
         assert_eq!(model_label("claude-fable-5-1"), "fable 5.1");
+        assert_eq!(model_label("claude-opus-5-6"), "opus 5.6");
         assert_eq!(model_label("claude-opus-5-5"), "opus 5.5");
         assert_eq!(model_label("claude-opus-5"), "opus 5");
         assert_eq!(model_label("opus"), "opus");

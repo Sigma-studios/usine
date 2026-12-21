@@ -237,10 +237,10 @@ impl Effort {
 /// or silently drop.
 ///
 /// * **Claude** — the `opus` (5.5), `sonnet` (5), and `fable` (5.1) aliases take
-///   the full range, as do the pinned `claude-opus-5-5` and `claude-fable-5-1`
-///   ids: both top out at `max` and have no `ultra`. Haiku 4.5 has no effort
-///   tiers, so it gets a single neutral entry. Matched by family rather than
-///   exact alias, so pinned ids resolve too.
+///   the full range, as do the pinned `claude-opus-5-6`, `claude-opus-5-5` and
+///   `claude-fable-5-1` ids: all top out at `max` and have no `ultra`. Haiku
+///   4.5 has no effort tiers, so it gets a single neutral entry. Matched by
+///   family rather than exact alias, so pinned ids resolve too.
 /// * **Codex** — GPT-5.6 Sol and Terra reach `ultra`, while Luna reaches `max`.
 ///   GPT-5.3 through GPT-5.5 reach `xhigh`, as did the retiring
 ///   `gpt-5.1-codex-max`; legacy or unknown ids stay at `high`.
@@ -250,7 +250,9 @@ impl Effort {
 /// Claude Code 2.1.259 baked catalog for Fable 5.1 (Sep 2026: `effort_cost_index`
 /// lists `low`…`max`). Opus 5.5 checked the same way against the 2.1.282 catalog
 /// (Sep 2026): `capabilities` carries `effort`/`xhigh_effort`/`max_effort` and no
-/// `ultra`, and the `opus` alias now targets `claude-opus-5-5`. Claude Code
+/// `ultra`, and the `opus` alias then targeted `claude-opus-5-5`. Opus 5.6
+/// (`claude-opus-5-6`) appears in the Claude Code 2.1.354 model list (Dec 2026)
+/// and is given the same levels as Opus 5.5 by decision. Claude Code
 /// clamps unsupported levels itself; Codex does not, which is why clamping
 /// happens before the CLI call.
 pub fn supported_efforts(provider: Provider, model: &str) -> &'static [Effort] {
@@ -2476,8 +2478,8 @@ mod tests {
     }
 
     #[test]
-    fn opus_5_5_takes_the_full_range_by_alias_or_pinned_id() {
-        for model in ["opus", "claude-opus-5-5"] {
+    fn opus_5_x_takes_the_full_range_by_alias_or_pinned_id() {
+        for model in ["opus", "claude-opus-5-5", "claude-opus-5-6"] {
             let efforts = supported_efforts(Provider::Claude, model);
             assert_eq!(efforts.last(), Some(&Effort::Max), "{model}");
             assert!(!efforts.contains(&Effort::Ultra), "{model}");
