@@ -246,6 +246,81 @@ fn lookup(token: &str) -> Option<PathBuf> {
 /// *and* videos) are fetched without a `Referer`.
 pub const REFERRER_META: &str = r#"<meta name="referrer" content="no-referrer">"#;
 
+/// WebKitGTK hands media to GStreamer only for a fixed set of protocols, so a
+/// `<video>` refuses `usine-media://` outright, while `fetch` and `<img>` accept
+/// it. When a local video fails to load, fetch it and play it from a data URL
+/// instead (not a blob one: WebKitGTK 2.54 fails to demux those about half the
+/// time). Capturing on the document runs before the element's own `onerror`,
+/// which only hears about it if this fails too. By then the reason is in
+/// `window.usineVideoErrors`, by `src` — see [`video_error`].
+pub const VIDEO_FALLBACK: &str = r##"<script>
+(() => {
+  const reasons = (window.usineVideoErrors = {});
+  const originals = new WeakMap();
+  const refused = {
+    404: "the file is gone or can't be read",
+    413: "it is over 100 MB, too big to play here",
+  };
+  const mediaError = (video, local) => {
+    const { code, message } = video.error || {};
+    const reason =
+      code === 2 ? "loading it was interrupted"
+      : code === 3 ? "it is damaged, or its codec can't be decoded here"
+      : local ? "it is damaged, or its format isn't supported here"
+      : "it couldn't be downloaded, or its format isn't supported here";
+    return message ? `${reason} (${message})` : reason;
+  };
+  document.addEventListener("error", async (e) => {
+    const video = e.target;
+    if (!(video instanceof HTMLVideoElement) || !e.isTrusted) return;
+    const src = video.getAttribute("src") || "";
+    if (!src.startsWith("usine-media:")) {
+      const local = src.startsWith("data:") && originals.get(video);
+      reasons[local || src] = mediaError(video, !!local);
+      return;
+    }
+    e.stopImmediatePropagation();
+    const url = src.split("#")[0];
+    let reason = "the file couldn't be loaded";
+    try {
+      const res = await fetch(`${url}&whole`);
+      if (!res.ok) {
+        reason = refused[res.status] || reason;
+        throw new Error(reason);
+      }
+      const blob = await res.blob();
+      const data = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+      if (video.getAttribute("src") !== src) return;
+      originals.set(video, url);
+      video.src = data;
+    } catch {
+      reasons[url] = reason;
+      video.dispatchEvent(new Event("error"));
+    }
+  }, true);
+})();
+</script>"##;
+
+/// Largest file [`VIDEO_FALLBACK`] may load whole (it asks with `&whole`); the
+/// page holds all of it in memory. Its message for a 413 names the size.
+const WHOLE_CAP: u64 = 100 * 1024 * 1024;
+
+/// Why the video at `src` wouldn't play, as [`VIDEO_FALLBACK`] recorded it.
+async fn video_error(src: &str) -> Option<String> {
+    let key = serde_json::to_string(src).ok()?;
+    let js = format!("dioxus.send((window.usineVideoErrors || {{}})[{key}] || null);");
+    dioxus::document::eval(&js)
+        .recv::<Option<String>>()
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Largest body for any range — video players ask for `bytes=0-` (or a huge
 /// closed range) and read on; handing them the whole file at once would stall
 /// the UI.
@@ -306,15 +381,20 @@ fn parse_range(header: Option<&str>, len: u64) -> ByteRange {
 fn status_only(status: StatusCode) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
+        // Without it a `fetch` can't see the status.
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(Vec::new())
         .expect("static response")
 }
 
 /// The response for `token` under `range` — pure except for the file read.
-fn respond_to(token: &str, range: Option<&str>) -> Response<Vec<u8>> {
+fn respond_to(token: &str, range: Option<&str>, whole: bool) -> Response<Vec<u8>> {
     let Some(path) = lookup(token) else {
         return status_only(StatusCode::NOT_FOUND);
     };
+    if whole && std::fs::metadata(&path).is_ok_and(|m| m.len() > WHOLE_CAP) {
+        return status_only(StatusCode::PAYLOAD_TOO_LARGE);
+    }
     serve_file(&path, range)
 }
 
@@ -369,7 +449,11 @@ pub(crate) fn serve(_id: WebViewId, req: Request<Vec<u8>>, responder: RequestAsy
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    std::thread::spawn(move || responder.respond(respond_to(&token, range.as_deref())));
+    let whole = req
+        .uri()
+        .query()
+        .is_some_and(|q| q.split('&').any(|p| p == "whole"));
+    std::thread::spawn(move || responder.respond(respond_to(&token, range.as_deref(), whole)));
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +507,19 @@ pub(crate) fn MediaThumb(alt: String, target: String) -> Element {
                         class: "md-link",
                         title: "{url}",
                         onclick: move |_| open_url(&url),
+                        "{label}"
+                    }
+                }
+            }
+            // The lightbox says why, and can open it elsewhere.
+            MediaSource::Local(_) if item.is_video() => {
+                let label = item.title();
+                let to_open = item.clone();
+                rsx! {
+                    button {
+                        class: "md-link",
+                        title: "Can't play this video here — click to see why",
+                        onclick: move |_| open_media_preview(to_open.clone()),
                         "{label}"
                     }
                 }
@@ -497,6 +594,8 @@ pub fn MediaPreviewHost() -> Element {
 #[component]
 fn MediaLightbox(item: MediaItem) -> Element {
     let mut failed = use_signal(|| false);
+    // Why a video failed, with the `src` it is about.
+    let mut reason = use_signal(|| None::<(String, String)>);
     // A new item in the same lightbox gets a fresh try.
     use_effect(use_reactive!(|item| {
         let _ = &item;
@@ -570,9 +669,18 @@ fn MediaLightbox(item: MediaItem) -> Element {
                 div { class: "modal-body",
                     match (src, failed()) {
                         (None, _) => rsx! { div { class: "hint", "Could not read {location}." } },
-                        (Some(_), true) if is_video => rsx! {
-                            div { class: "hint", "Can't play this video here — open it in the viewer instead." }
-                        },
+                        (Some(src), true) if is_video => {
+                            let why = reason
+                                .read()
+                                .as_ref()
+                                .filter(|(of, _)| *of == src)
+                                .map(|(_, why)| format!(": {why}"))
+                                .unwrap_or_default();
+                            let instead = if remote { "in the browser" } else { "in the viewer" };
+                            rsx! {
+                                div { class: "hint", "Can't play this video here{why}. Open it {instead} instead." }
+                            }
+                        }
                         (Some(_), true) => rsx! {
                             div { class: "hint", "Could not load {location}." }
                         },
@@ -583,7 +691,15 @@ fn MediaLightbox(item: MediaItem) -> Element {
                                 controls: true,
                                 autoplay: true,
                                 playsinline: true,
-                                onerror: move |_| failed.set(true),
+                                onerror: move |_| {
+                                    failed.set(true);
+                                    let src = src.clone();
+                                    spawn(async move {
+                                        if let Some(why) = video_error(&src).await {
+                                            reason.set(Some((src, why)));
+                                        }
+                                    });
+                                },
                             }
                         },
                         (Some(src), false) => rsx! {
@@ -723,36 +839,47 @@ mod tests {
             .unwrap()
             .to_string();
 
-        let full = respond_to(&token, None);
+        let full = respond_to(&token, None, false);
         assert_eq!(full.status(), StatusCode::OK);
         assert_eq!(full.body(), b"0123456789");
         assert_eq!(header(&full, header::CONTENT_TYPE), "video/mp4");
         assert_eq!(header(&full, header::ACCEPT_RANGES), "bytes");
 
-        let part = respond_to(&token, Some("bytes=2-4"));
+        let part = respond_to(&token, Some("bytes=2-4"), false);
         assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(part.body(), b"234");
         assert_eq!(header(&part, header::CONTENT_RANGE), "bytes 2-4/10");
 
-        let tail = respond_to(&token, Some("bytes=-3"));
+        let tail = respond_to(&token, Some("bytes=-3"), false);
         assert_eq!(tail.body(), b"789");
 
-        let bad = respond_to(&token, Some("bytes=50-"));
+        let bad = respond_to(&token, Some("bytes=50-"), false);
         assert_eq!(bad.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(header(&bad, header::CONTENT_RANGE), "bytes */10");
 
+        // Loading it whole is only refused past the cap (a sparse file here).
+        assert_eq!(respond_to(&token, None, true).status(), StatusCode::OK);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_len(WHOLE_CAP + 1).unwrap();
+        let big = respond_to(&token, None, true);
+        assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(header(&big, header::ACCESS_CONTROL_ALLOW_ORIGIN), "*");
+
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(respond_to(&token, None).status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            respond_to(&token, None, false).status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[test]
     fn unregistered_tokens_are_not_served() {
         assert_eq!(
-            respond_to("0000000000000000.png", None).status(),
+            respond_to("0000000000000000.png", None, false).status(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            respond_to("../etc/passwd", None).status(),
+            respond_to("../etc/passwd", None, false).status(),
             StatusCode::NOT_FOUND
         );
     }

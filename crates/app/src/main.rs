@@ -119,7 +119,11 @@ fn main() {
         .with_asynchronous_custom_protocol(ui::media::SCHEME, ui::media::serve)
         // Remote media embeds go out without a Referer (`<video>` has no
         // per-element `referrerpolicy`, so it has to be document-wide).
-        .with_custom_head(ui::media::REFERRER_META.to_string());
+        .with_custom_head(format!(
+            "{}{}",
+            ui::media::REFERRER_META,
+            ui::media::VIDEO_FALLBACK
+        ));
     // Dioxus builds a default "Window / Edit" menu bar for every platform. On
     // macOS that lives in the system menu bar and carries the standard
     // Cmd+C/V/Q shortcuts, so it stays — as our copy, whose Quit goes through
