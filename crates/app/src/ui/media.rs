@@ -270,6 +270,29 @@ pub const VIDEO_FALLBACK: &str = r##"<script>
       : "it couldn't be downloaded, or its format isn't supported here";
     return message ? `${reason} (${message})` : reason;
   };
+  // A thumbnail with a sound track opens an audio stream, muted or not. When
+  // the output fails to wake up for it, that stream and the lightbox's wait
+  // forever. So hide the sound tracks of an MP4: relabel their boxes `free`,
+  // which players skip. Other formats keep theirs.
+  const dropSound = (view, at, end) => {
+    const type = (i) => String.fromCharCode(...[4, 5, 6, 7].map((k) => view.getUint8(i + k)));
+    let sound = false;
+    while (at + 8 <= end) {
+      let size = view.getUint32(at);
+      let head = 8;
+      if (size === 1 && at + 16 <= end) {
+        size = Number(view.getBigUint64(at + 8));
+        head = 16;
+      } else if (size === 0) size = end - at;
+      if (size < head || at + size > end) break;
+      const name = type(at);
+      if (name === "moov" || name === "mdia") sound = dropSound(view, at + head, at + size) || sound;
+      else if (name === "trak" && dropSound(view, at + head, at + size)) view.setUint32(at + 4, 0x66726565);
+      else if (name === "hdlr" && size >= head + 12) sound = type(at + head + 4) === "soun" || sound;
+      at += size;
+    }
+    return sound;
+  };
   document.addEventListener("error", async (e) => {
     const video = e.target;
     if (!(video instanceof HTMLVideoElement) || !e.isTrusted) return;
@@ -288,7 +311,12 @@ pub const VIDEO_FALLBACK: &str = r##"<script>
         reason = refused[res.status] || reason;
         throw new Error(reason);
       }
-      const blob = await res.blob();
+      let blob = await res.blob();
+      if (!video.controls) {
+        const bytes = await blob.arrayBuffer();
+        dropSound(new DataView(bytes), 0, bytes.byteLength);
+        blob = new Blob([bytes], { type: blob.type });
+      }
       const data = await new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(reader.result);
