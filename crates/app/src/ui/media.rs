@@ -323,7 +323,7 @@ pub const VIDEO_FALLBACK: &str = r##"<script>
         reader.onerror = () => reject(reader.error);
         reader.readAsDataURL(blob);
       });
-      if (video.getAttribute("src") !== src) return;
+      if (!video.isConnected || video.getAttribute("src") !== src) return;
       originals.set(video, url);
       video.src = data;
     } catch {
@@ -331,6 +331,21 @@ pub const VIDEO_FALLBACK: &str = r##"<script>
       video.dispatchEvent(new Event("error"));
     }
   }, true);
+  // WebKit keeps a removed video's player, about 60 MB each, until its source
+  // is taken away. Wait a moment first: a moved video is removed and put back.
+  const release = (video) => {
+    if (video.isConnected || !video.hasAttribute("src")) return;
+    video.removeAttribute("src");
+    video.load();
+  };
+  new MutationObserver((changes) => {
+    for (const { removedNodes } of changes)
+      for (const node of removedNodes) {
+        if (!(node instanceof Element)) continue;
+        const videos = node.matches("video") ? [node] : node.querySelectorAll("video");
+        for (const video of videos) setTimeout(release, 0, video);
+      }
+  }).observe(document, { childList: true, subtree: true });
 })();
 </script>"##;
 
