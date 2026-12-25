@@ -741,9 +741,9 @@ fn QueuedTurns(session_id: Uuid, turns: Vec<SessionTurn>, running: bool) -> Elem
     }
 }
 
-/// The files sent with one turn: images open a preview, other files open in
-/// their default app, and any existing file can be revealed. Read-only — a
-/// sent file can't be taken back.
+/// The files sent with one turn: images, videos and audio preview in-app, other
+/// files open in their default app, and any existing file can be revealed.
+/// Read-only — a sent file can't be taken back.
 #[component]
 fn TurnAttachments(paths: Vec<PathBuf>) -> Element {
     if paths.is_empty() {

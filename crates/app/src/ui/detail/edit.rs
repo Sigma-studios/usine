@@ -275,9 +275,10 @@ pub(super) fn Attachments(card_id: Uuid) -> Element {
     }
 }
 
-/// The attached files, as removable chips: images and videos preview in-app, other files
-/// open in their default app, and a deleted file is greyed out. Renders
-/// nothing when the list is empty, so it can sit above a chat box unconditionally.
+/// The attached files, as removable chips: images, videos and audio preview
+/// in-app, other files open in their default app, and a deleted file is greyed
+/// out. Renders nothing when the list is empty, so it can sit above a chat box
+/// unconditionally.
 #[component]
 pub(crate) fn AttachmentChips(card_id: Uuid) -> Element {
     let state = use_context::<AppState>();

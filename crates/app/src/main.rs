@@ -117,12 +117,13 @@ fn main() {
         // Local files embedded in agent output (`![…](/abs/path.png)`) and
         // attachment previews — only paths the renderer registered.
         .with_asynchronous_custom_protocol(ui::media::SCHEME, ui::media::serve)
-        // Remote media embeds go out without a Referer (`<video>` has no
-        // per-element `referrerpolicy`, so it has to be document-wide).
+        // Remote media embeds go out without a Referer (`<video>` and `<audio>`
+        // have no per-element `referrerpolicy`, so it has to be document-wide).
+        // The script makes local videos and audio play on Linux.
         .with_custom_head(format!(
             "{}{}",
             ui::media::REFERRER_META,
-            ui::media::VIDEO_FALLBACK
+            ui::media::MEDIA_FALLBACK
         ));
     // Dioxus builds a default "Window / Edit" menu bar for every platform. On
     // macOS that lives in the system menu bar and carries the standard

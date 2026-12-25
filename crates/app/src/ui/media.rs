@@ -1,12 +1,14 @@
 //! Media embeds: agents write `![caption](target)` and the reader sees a small
-//! thumbnail; clicking it opens a lightbox (the same one attachment chips use).
+//! thumbnail (a button for audio); clicking it opens a lightbox (the same one
+//! attachment chips use).
 //!
 //! Local files reach the webview through the `usine-media://` protocol, which
 //! only serves paths this module registered while rendering — the page can't
 //! ask for an arbitrary file. Remote `http(s)` media is loaded by the webview
 //! directly, without a referrer: the document sets `<meta name="referrer"
 //! content="no-referrer">` ([`REFERRER_META`], installed in `main.rs`), which
-//! also covers `<video>` — it has no `referrerpolicy` attribute of its own.
+//! also covers `<video>` and `<audio>` — they have no `referrerpolicy` attribute
+//! of their own.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -28,12 +30,13 @@ pub(crate) const SCHEME: &str = "usine-media";
 pub(crate) enum MediaKind {
     Image(&'static str),
     Video(&'static str),
+    Audio(&'static str),
 }
 
 impl MediaKind {
     pub(crate) fn mime(self) -> &'static str {
         match self {
-            MediaKind::Image(m) | MediaKind::Video(m) => m,
+            MediaKind::Image(m) | MediaKind::Video(m) | MediaKind::Audio(m) => m,
         }
     }
 }
@@ -55,6 +58,13 @@ pub(crate) fn media_kind(name: &str) -> Option<MediaKind> {
         "webm" => MediaKind::Video("video/webm"),
         "mov" => MediaKind::Video("video/quicktime"),
         "ogv" => MediaKind::Video("video/ogg"),
+        "mp3" => MediaKind::Audio("audio/mpeg"),
+        "wav" => MediaKind::Audio("audio/wav"),
+        "ogg" | "oga" | "opus" => MediaKind::Audio("audio/ogg"),
+        "m4a" => MediaKind::Audio("audio/mp4"),
+        "aac" => MediaKind::Audio("audio/aac"),
+        "flac" => MediaKind::Audio("audio/flac"),
+        "weba" => MediaKind::Audio("audio/webm"),
         _ => return None,
     })
 }
@@ -168,6 +178,10 @@ impl MediaItem {
         matches!(self.kind, MediaKind::Video(_))
     }
 
+    fn is_audio(&self) -> bool {
+        matches!(self.kind, MediaKind::Audio(_))
+    }
+
     /// Caption for the header: the alt, else the file name / URL.
     fn title(&self) -> String {
         if !self.alt.trim().is_empty() {
@@ -243,26 +257,26 @@ fn lookup(token: &str) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// Installed as the webview document's custom head: remote embeds (images
-/// *and* videos) are fetched without a `Referer`.
+/// *and* players) are fetched without a `Referer`.
 pub const REFERRER_META: &str = r#"<meta name="referrer" content="no-referrer">"#;
 
 /// WebKitGTK hands media to GStreamer only for a fixed set of protocols, so a
-/// `<video>` refuses `usine-media://` outright, while `fetch` and `<img>` accept
-/// it. When a local video fails to load, fetch it and play it from a data URL
-/// instead (not a blob one: WebKitGTK 2.54 fails to demux those about half the
-/// time). Capturing on the document runs before the element's own `onerror`,
-/// which only hears about it if this fails too. By then the reason is in
-/// `window.usineVideoErrors`, by `src` — see [`video_error`].
-pub const VIDEO_FALLBACK: &str = r##"<script>
+/// `<video>` or `<audio>` refuses `usine-media://` outright, while `fetch` and
+/// `<img>` accept it. When a local one fails to load, fetch it and play it from
+/// a data URL instead (not a blob one: WebKitGTK 2.54 fails to demux those about
+/// half the time). Capturing on the document runs before the element's own
+/// `onerror`, which only hears about it if this fails too. By then the reason is
+/// in `window.usineMediaErrors`, by `src` — see [`media_error`].
+pub const MEDIA_FALLBACK: &str = r##"<script>
 (() => {
-  const reasons = (window.usineVideoErrors = {});
+  const reasons = (window.usineMediaErrors = {});
   const originals = new WeakMap();
   const refused = {
     404: "the file is gone or can't be read",
     413: "it is over 100 MB, too big to play here",
   };
-  const mediaError = (video, local) => {
-    const { code, message } = video.error || {};
+  const mediaError = (media, local) => {
+    const { code, message } = media.error || {};
     const reason =
       code === 2 ? "loading it was interrupted"
       : code === 3 ? "it is damaged, or its codec can't be decoded here"
@@ -294,12 +308,12 @@ pub const VIDEO_FALLBACK: &str = r##"<script>
     return sound;
   };
   document.addEventListener("error", async (e) => {
-    const video = e.target;
-    if (!(video instanceof HTMLVideoElement) || !e.isTrusted) return;
-    const src = video.getAttribute("src") || "";
+    const media = e.target;
+    if (!(media instanceof HTMLMediaElement) || !e.isTrusted) return;
+    const src = media.getAttribute("src") || "";
     if (!src.startsWith("usine-media:")) {
-      const local = src.startsWith("data:") && originals.get(video);
-      reasons[local || src] = mediaError(video, !!local);
+      const local = src.startsWith("data:") && originals.get(media);
+      reasons[local || src] = mediaError(media, !!local);
       return;
     }
     e.stopImmediatePropagation();
@@ -312,7 +326,7 @@ pub const VIDEO_FALLBACK: &str = r##"<script>
         throw new Error(reason);
       }
       let blob = await res.blob();
-      if (!video.controls) {
+      if (media instanceof HTMLVideoElement && !media.controls) {
         const bytes = await blob.arrayBuffer();
         dropSound(new DataView(bytes), 0, bytes.byteLength);
         blob = new Blob([bytes], { type: blob.type });
@@ -323,40 +337,41 @@ pub const VIDEO_FALLBACK: &str = r##"<script>
         reader.onerror = () => reject(reader.error);
         reader.readAsDataURL(blob);
       });
-      if (!video.isConnected || video.getAttribute("src") !== src) return;
-      originals.set(video, url);
-      video.src = data;
+      if (!media.isConnected || media.getAttribute("src") !== src) return;
+      originals.set(media, url);
+      media.src = data;
     } catch {
       reasons[url] = reason;
-      video.dispatchEvent(new Event("error"));
+      media.dispatchEvent(new Event("error"));
     }
   }, true);
-  // WebKit keeps a removed video's player, about 60 MB each, until its source
-  // is taken away. Wait a moment first: a moved video is removed and put back.
-  const release = (video) => {
-    if (video.isConnected || !video.hasAttribute("src")) return;
-    video.removeAttribute("src");
-    video.load();
+  // WebKit keeps a removed player (about 60 MB for a video) until its source is
+  // taken away. Wait a moment first: a moved one is removed and put back.
+  const release = (media) => {
+    if (media.isConnected || !media.hasAttribute("src")) return;
+    media.removeAttribute("src");
+    media.load();
   };
   new MutationObserver((changes) => {
     for (const { removedNodes } of changes)
       for (const node of removedNodes) {
         if (!(node instanceof Element)) continue;
-        const videos = node.matches("video") ? [node] : node.querySelectorAll("video");
-        for (const video of videos) setTimeout(release, 0, video);
+        const players = node.matches("video, audio") ? [node] : node.querySelectorAll("video, audio");
+        for (const media of players) setTimeout(release, 0, media);
       }
   }).observe(document, { childList: true, subtree: true });
 })();
 </script>"##;
 
-/// Largest file [`VIDEO_FALLBACK`] may load whole (it asks with `&whole`); the
+/// Largest file [`MEDIA_FALLBACK`] may load whole (it asks with `&whole`); the
 /// page holds all of it in memory. Its message for a 413 names the size.
 const WHOLE_CAP: u64 = 100 * 1024 * 1024;
 
-/// Why the video at `src` wouldn't play, as [`VIDEO_FALLBACK`] recorded it.
-async fn video_error(src: &str) -> Option<String> {
+/// Why the video or audio at `src` wouldn't play, as [`MEDIA_FALLBACK`]
+/// recorded it.
+async fn media_error(src: &str) -> Option<String> {
     let key = serde_json::to_string(src).ok()?;
-    let js = format!("dioxus.send((window.usineVideoErrors || {{}})[{key}] || null);");
+    let js = format!("dioxus.send((window.usineMediaErrors || {{}})[{key}] || null);");
     dioxus::document::eval(&js)
         .recv::<Option<String>>()
         .await
@@ -364,10 +379,8 @@ async fn video_error(src: &str) -> Option<String> {
         .flatten()
 }
 
-/// Largest body for any range — video players ask for `bytes=0-` (or a huge
-/// closed range) and read on; handing them the whole file at once would stall
-/// the UI.
-
+/// Largest body for any range — players ask for `bytes=0-` (or a huge closed
+/// range) and read on; handing them the whole file at once would stall the UI.
 const RANGE_CAP: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -514,7 +527,7 @@ fn close_media_preview() {
     *MEDIA_PREVIEW.write() = None;
 }
 
-/// The inline thumbnail for `![alt](target)`.
+/// The inline thumbnail for `![alt](target)`; for audio, a button.
 #[component]
 pub(crate) fn MediaThumb(alt: String, target: String) -> Element {
     // The `src` that failed to load; compared rather than a bool so a changed
@@ -536,6 +549,20 @@ pub(crate) fn MediaThumb(alt: String, target: String) -> Element {
     let (Some(item), Some(src)) = (item, src) else {
         return missing();
     };
+    // No `<audio>` here: every live player holds an audio stream, and one that
+    // hangs takes the lightbox's down with it (see `dropSound`).
+    if item.is_audio() {
+        let title = item.location();
+        let label = item.title();
+        return rsx! {
+            button {
+                class: "md-media-audio",
+                title: "{title}",
+                onclick: move |_| open_media_preview(item.clone()),
+                "♪ {label}"
+            }
+        };
+    }
     if failed.read().as_deref() == Some(src.as_str()) {
         return match &item.source {
             MediaSource::Remote(url) => {
@@ -637,7 +664,7 @@ pub fn MediaPreviewHost() -> Element {
 #[component]
 fn MediaLightbox(item: MediaItem) -> Element {
     let mut failed = use_signal(|| false);
-    // Why a video failed, with the `src` it is about.
+    // Why a video or audio failed, with the `src` it is about.
     let mut reason = use_signal(|| None::<(String, String)>);
     // A new item in the same lightbox gets a fresh try.
     use_effect(use_reactive!(|item| {
@@ -649,7 +676,14 @@ fn MediaLightbox(item: MediaItem) -> Element {
     let src = item.src();
     let remote = matches!(item.source, MediaSource::Remote(_));
     let referrer = remote.then_some("no-referrer");
-    let is_video = item.is_video();
+    let mut play_failed = move |src: String| {
+        failed.set(true);
+        spawn(async move {
+            if let Some(why) = media_error(&src).await {
+                reason.set(Some((src, why)));
+            }
+        });
+    };
 
     let open_label = if remote {
         "Open in browser"
@@ -710,9 +744,13 @@ fn MediaLightbox(item: MediaItem) -> Element {
                     }
                 }
                 div { class: "modal-body",
-                    match (src, failed()) {
-                        (None, _) => rsx! { div { class: "hint", "Could not read {location}." } },
-                        (Some(src), true) if is_video => {
+                    match (src, item.kind, failed()) {
+                        (None, ..) => rsx! { div { class: "hint", "Could not read {location}." } },
+                        (Some(_), MediaKind::Image(_), true) => rsx! {
+                            div { class: "hint", "Could not load {location}." }
+                        },
+                        (Some(src), MediaKind::Video(_) | MediaKind::Audio(_), true) => {
+                            let what = if item.is_audio() { "audio" } else { "video" };
                             let why = reason
                                 .read()
                                 .as_ref()
@@ -721,31 +759,35 @@ fn MediaLightbox(item: MediaItem) -> Element {
                                 .unwrap_or_default();
                             let instead = if remote { "in the browser" } else { "in the viewer" };
                             rsx! {
-                                div { class: "hint", "Can't play this video here{why}. Open it {instead} instead." }
+                                div { class: "hint", "Can't play this {what} here{why}. Open it {instead} instead." }
                             }
                         }
-                        (Some(_), true) => rsx! {
-                            div { class: "hint", "Could not load {location}." }
-                        },
-                        (Some(src), false) if is_video => rsx! {
-                            video {
-                                key: "{src}",
-                                src: "{src}",
-                                controls: true,
-                                autoplay: true,
-                                playsinline: true,
-                                onerror: move |_| {
-                                    failed.set(true);
-                                    let src = src.clone();
-                                    spawn(async move {
-                                        if let Some(why) = video_error(&src).await {
-                                            reason.set(Some((src, why)));
-                                        }
-                                    });
-                                },
+                        (Some(src), MediaKind::Video(_), false) => {
+                            let playing = src.clone();
+                            rsx! {
+                                video {
+                                    key: "{src}",
+                                    src: "{src}",
+                                    controls: true,
+                                    autoplay: true,
+                                    playsinline: true,
+                                    onerror: move |_| play_failed(playing.clone()),
+                                }
                             }
-                        },
-                        (Some(src), false) => rsx! {
+                        }
+                        (Some(src), MediaKind::Audio(_), false) => {
+                            let playing = src.clone();
+                            rsx! {
+                                audio {
+                                    key: "{src}",
+                                    src: "{src}",
+                                    controls: true,
+                                    autoplay: true,
+                                    onerror: move |_| play_failed(playing.clone()),
+                                }
+                            }
+                        }
+                        (Some(src), MediaKind::Image(_), false) => rsx! {
                             img {
                                 key: "{src}",
                                 src: "{src}",
@@ -776,6 +818,22 @@ mod tests {
             media_kind("https://x.dev/a.mp4?token=1#t=3"),
             Some(MediaKind::Video("video/mp4"))
         );
+        for (ext, mime) in [
+            ("mp3", "audio/mpeg"),
+            ("wav", "audio/wav"),
+            ("ogg", "audio/ogg"),
+            ("oga", "audio/ogg"),
+            ("opus", "audio/ogg"),
+            ("m4a", "audio/mp4"),
+            ("aac", "audio/aac"),
+            ("flac", "audio/flac"),
+            ("weba", "audio/webm"),
+        ] {
+            let audio = Some(MediaKind::Audio(mime));
+            assert_eq!(media_kind(&format!("/x/a.{ext}")), audio);
+            assert_eq!(media_kind(&format!("A.{}", ext.to_uppercase())), audio);
+            assert_eq!(media_kind(&format!("https://x.dev/a.{ext}?t=1#x")), audio);
+        }
         assert_eq!(media_kind("https://x.dev/image?id=3"), None);
         assert_eq!(media_kind("notes.txt"), None);
         assert_eq!(media_kind("/dir.png/file"), None);
@@ -810,6 +868,15 @@ mod tests {
         let item = MediaItem::from_embed("x", "https://x.dev/image?id=3").unwrap();
         assert!(matches!(item.kind, MediaKind::Image(_)));
         assert!(MediaItem::from_embed("x", "/tmp/notes.txt").is_none());
+    }
+
+    #[test]
+    fn audio_embeds_are_audio_wherever_they_live() {
+        for target in ["/tmp/tone.mp3", "https://x.dev/tone.mp3?dl=1"] {
+            let item = MediaItem::from_embed("Tone", target).unwrap();
+            assert_eq!(item.kind, MediaKind::Audio("audio/mpeg"), "{target}");
+            assert!(item.is_audio() && !item.is_video());
+        }
     }
 
     #[test]
@@ -867,20 +934,36 @@ mod tests {
         res.headers().get(name).unwrap().to_str().unwrap()
     }
 
+    /// Register `path`; its token.
+    fn registered(path: &Path) -> String {
+        let url = media_url(path, 1);
+        let name = url.rsplit('/').next().unwrap();
+        name.split('?').next().unwrap().to_string()
+    }
+
+    #[test]
+    fn audio_is_served_with_its_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.mp3");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let token = registered(&path);
+
+        let full = respond_to(&token, None, true);
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(header(&full, header::CONTENT_TYPE), "audio/mpeg");
+
+        let part = respond_to(&token, Some("bytes=2-4"), false);
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(part.body(), b"234");
+        assert_eq!(header(&part, header::CONTENT_TYPE), "audio/mpeg");
+    }
+
     #[test]
     fn serving_answers_full_partial_and_unsatisfiable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("clip.mp4");
         std::fs::write(&path, b"0123456789").unwrap();
-        let url = media_url(&path, 1);
-        let token = url
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .split('?')
-            .next()
-            .unwrap()
-            .to_string();
+        let token = registered(&path);
 
         let full = respond_to(&token, None, false);
         assert_eq!(full.status(), StatusCode::OK);
