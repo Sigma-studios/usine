@@ -1274,7 +1274,8 @@ body.resizing .info-tip { visibility: hidden; opacity: 0; }
   padding: 1px 7px; border-radius: 999px;
   color: var(--green); border: 1px solid var(--green);
 }
-.usage-bar .usage-awake .info-tip { left: 0; font-weight: 400; }
+.usage-awake.failed { color: var(--amber); border-color: var(--amber); }
+.usage-bar .usage-awake .info-tip { left: 0; font-weight: 400; overflow-wrap: anywhere; }
 .usage-bar:has(.usage-awake:hover) > .info-tip { visibility: hidden; opacity: 0; }
 .usage-bar:hover .usage-awake:not(:hover) > .info-tip { visibility: hidden; opacity: 0; }
 .usage-bar:has(.usage-credits:hover) > .info-tip { visibility: hidden; opacity: 0; }

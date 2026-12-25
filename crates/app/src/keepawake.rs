@@ -38,7 +38,7 @@ pub enum AwakeStatus {
     Holding,
     /// This platform has no way to hold it.
     Unsupported(&'static str),
-    /// Holding it failed; not retried until the work changes.
+    /// Holding it failed; retried with a growing delay while still needed.
     Failed(String),
 }
 
@@ -50,6 +50,12 @@ const POLL: Duration = Duration::from_secs(5);
 /// (implement → validation → review) can drop the count to 0 for a moment;
 /// with the lid closed, releasing then would suspend at once.
 const GRACE: Duration = Duration::from_secs(60);
+/// Delay before retrying a failed hold, doubled on each failure in a row up to
+/// [`RETRY_MAX`]. logind refuses while a suspend is under way, which clears
+/// within seconds; a missing binary or a polkit refusal won't, and shouldn't
+/// turn into a spawn loop.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// The live block, kept here so [`release_now`] can free it on exit.
 static HELD: Mutex<Option<Inhibitor>> = Mutex::new(None);
@@ -77,10 +83,10 @@ async fn controller(mut rx: UnboundedReceiver<(bool, bool)>) {
     let mut enabled = false;
     let mut work = false;
     let mut work_ended: Option<Instant> = None;
-    // Set when holding failed; cleared when the work changes or once nothing
-    // needs holding, so a missing binary or a polkit refusal can't turn into
-    // a spawn loop.
-    let mut failed: Option<AwakeStatus> = None;
+    // Set when holding failed; cleared when the setting or the work changes,
+    // when there's nothing to hold (no work, or on battery), or once a retry
+    // is confirmed to have held.
+    let mut failure: Option<Failure> = None;
     loop {
         match tokio::time::timeout(POLL, rx.next()).await {
             Ok(Some((e, w))) => {
@@ -96,7 +102,7 @@ async fn controller(mut rx: UnboundedReceiver<(bool, bool)>) {
                 }
                 enabled = e;
                 work = w;
-                failed = None;
+                failure = None;
             }
             Ok(None) => {
                 release().await;
@@ -104,7 +110,62 @@ async fn controller(mut rx: UnboundedReceiver<(bool, bool)>) {
             }
             Err(_) => {}
         }
-        reconcile(enabled, work, &mut work_ended, &mut failed).await;
+        reconcile(enabled, work, &mut work_ended, &mut failure).await;
+    }
+}
+
+/// Why the block isn't held although it should be, and when to try again.
+#[derive(Clone, Debug, PartialEq)]
+struct Failure {
+    status: AwakeStatus,
+    /// Failures in a row, this one included.
+    attempts: u32,
+    /// `None`: permanent (unsupported platform), never retried.
+    retry_at: Option<Instant>,
+}
+
+impl Failure {
+    fn failed(previous: Option<&Failure>, err: String, now: Instant) -> Failure {
+        let attempts = previous.map_or(0, |f| f.attempts).saturating_add(1);
+        let delay = RETRY_FIRST
+            .saturating_mul(2u32.saturating_pow(attempts - 1))
+            .min(RETRY_MAX);
+        Failure {
+            status: AwakeStatus::Failed(err),
+            attempts,
+            retry_at: Some(now + delay),
+        }
+    }
+
+    fn unsupported(why: &'static str) -> Failure {
+        Failure {
+            status: AwakeStatus::Unsupported(why),
+            attempts: 1,
+            retry_at: None,
+        }
+    }
+}
+
+/// What one check does about the block.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Release,
+    Keep,
+    /// Failed and not due for a retry: show this status meanwhile.
+    Wait(AwakeStatus),
+    Acquire,
+}
+
+fn next_step(hold: bool, held: bool, failure: Option<&Failure>, now: Instant) -> Step {
+    if !hold {
+        return Step::Release;
+    }
+    if held {
+        return Step::Keep;
+    }
+    match failure {
+        Some(f) if f.retry_at.is_none_or(|at| now < at) => Step::Wait(f.status.clone()),
+        _ => Step::Acquire,
     }
 }
 
@@ -112,18 +173,13 @@ async fn reconcile(
     enabled: bool,
     work: bool,
     work_ended: &mut Option<Instant>,
-    failed: &mut Option<AwakeStatus>,
+    failure: &mut Option<Failure>,
 ) {
     let now = Instant::now();
     if work_ended.is_some_and(|t| now - t >= GRACE) {
         *work_ended = None;
     }
     let needed = work || work_ended.is_some();
-    // Nothing left to hold for: a stale failure would otherwise linger in
-    // Settings after the grace period until the next run starts.
-    if !needed {
-        *failed = None;
-    }
     // Only look at power while it matters.
     let on_ac = if needed {
         on_ac().await.unwrap_or(true)
@@ -137,43 +193,54 @@ async fn reconcile(
         match inhibitor.exited().await {
             Some(err) => {
                 tracing::warn!("keep-awake: {err}");
-                *failed = Some(AwakeStatus::Failed(err));
+                *failure = Some(Failure::failed(failure.as_ref(), err, now));
             }
-            None => put_held(inhibitor),
+            None => {
+                put_held(inhibitor);
+                *failure = None;
+            }
         }
+    }
+    // Nothing to hold: drop a stale failure, so Settings shows the real reason
+    // and plugging back in (or the next run) tries again at once.
+    if !hold {
+        *failure = None;
     }
 
     let status = if !enabled {
         release().await;
         AwakeStatus::Disabled
-    } else if let Some(f) = failed.clone() {
-        release().await;
-        f
-    } else if !hold {
-        release().await;
-        if needed && !on_ac {
-            AwakeStatus::OnBattery
-        } else {
-            AwakeStatus::Idle
-        }
-    } else if is_held() {
-        AwakeStatus::Holding
     } else {
-        match Inhibitor::acquire().await {
-            Ok(inhibitor) => {
-                put_held(inhibitor);
-                AwakeStatus::Holding
+        match next_step(hold, is_held(), failure.as_ref(), now) {
+            Step::Release => {
+                release().await;
+                if needed && !on_ac {
+                    AwakeStatus::OnBattery
+                } else {
+                    AwakeStatus::Idle
+                }
             }
-            Err(AcquireError::Unsupported(why)) => {
-                *failed = Some(AwakeStatus::Unsupported(why));
-                AwakeStatus::Unsupported(why)
-            }
-            Err(AcquireError::Failed(err)) => {
-                tracing::warn!("keep-awake: {err}");
-                let status = AwakeStatus::Failed(err);
-                *failed = Some(status.clone());
-                status
-            }
+            Step::Keep => AwakeStatus::Holding,
+            Step::Wait(status) => status,
+            Step::Acquire => match Inhibitor::acquire().await {
+                Ok(inhibitor) => {
+                    // `failure` stays until the next check finds the child
+                    // alive: a refusal slower than `acquire`'s own check must
+                    // not restart the delays.
+                    put_held(inhibitor);
+                    AwakeStatus::Holding
+                }
+                Err(err) => {
+                    let failed = match err {
+                        AcquireError::Unsupported(why) => Failure::unsupported(why),
+                        AcquireError::Failed(err) => {
+                            tracing::warn!("keep-awake: {err}");
+                            Failure::failed(failure.as_ref(), err, now)
+                        }
+                    };
+                    failure.insert(failed).status.clone()
+                }
+            },
         }
     };
     if *KEEP_AWAKE.peek() != status {
@@ -421,6 +488,58 @@ mod tests {
             now
         ));
         assert!(!should_hold(false, None, true, now));
+    }
+
+    #[test]
+    fn a_failure_is_retried_while_work_continues() {
+        let now = Instant::now();
+        let failure = Failure::failed(None, "already running".into(), now);
+        let step = |after| next_step(true, false, Some(&failure), now + after);
+        let waiting = Step::Wait(AwakeStatus::Failed("already running".into()));
+        assert_eq!(step(Duration::ZERO), waiting);
+        assert_eq!(step(RETRY_FIRST - Duration::from_millis(1)), waiting);
+        assert_eq!(step(RETRY_FIRST), Step::Acquire);
+    }
+
+    #[test]
+    fn an_unsupported_platform_is_never_retried() {
+        let now = Instant::now();
+        assert_eq!(
+            next_step(
+                true,
+                false,
+                Some(&Failure::unsupported("nope")),
+                now + Duration::from_secs(86_400)
+            ),
+            Step::Wait(AwakeStatus::Unsupported("nope"))
+        );
+    }
+
+    #[test]
+    fn a_failure_neither_blocks_a_release_nor_drops_a_held_lock() {
+        let now = Instant::now();
+        let failure = Failure::failed(None, "no".into(), now);
+        for held in [false, true] {
+            assert_eq!(next_step(false, held, Some(&failure), now), Step::Release);
+        }
+        assert_eq!(next_step(true, true, Some(&failure), now), Step::Keep);
+        assert_eq!(next_step(true, false, None, now), Step::Acquire);
+    }
+
+    #[test]
+    fn retry_delays_double_up_to_the_cap() {
+        let now = Instant::now();
+        let mut failure: Option<Failure> = None;
+        let delays: Vec<u64> = (0..40)
+            .map(|_| {
+                let next = Failure::failed(failure.as_ref(), "no".into(), now);
+                let delay = next.retry_at.unwrap() - now;
+                failure = Some(next);
+                delay.as_secs()
+            })
+            .collect();
+        assert_eq!(delays[..6], [5, 10, 20, 40, 60, 60]);
+        assert!(delays[6..].iter().all(|d| *d == 60));
     }
 
     fn supply(root: &Path, name: &str, files: &[(&str, &str)]) {

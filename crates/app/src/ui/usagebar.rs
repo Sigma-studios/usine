@@ -31,6 +31,7 @@ use usine_core::{
 };
 use uuid::Uuid;
 
+use crate::keepawake::{AwakeStatus, KEEP_AWAKE};
 use crate::state::AppState;
 use crate::ui::update::UpdateControl;
 use crate::ui::widgets::provider_value;
@@ -126,6 +127,8 @@ pub fn UsageBar() -> Element {
     let label = refreshed_label(snapshot.refreshed_at, now_millis());
     let empty_msg = empty.then(|| empty_message(snapshot.refreshed_at, pending().is_some()));
 
+    let awake = awake_chip(&KEEP_AWAKE.read());
+
     rsx! {
         div { class: "usage-bar has-tip",
             if let Some(msg) = empty_msg {
@@ -133,10 +136,10 @@ pub fn UsageBar() -> Element {
             }
             {claude}
             {codex}
-            if *crate::keepawake::KEEP_AWAKE.read() == crate::keepawake::AwakeStatus::Holding {
-                span { class: "usage-awake has-tip",
-                    "Keeping awake"
-                    span { class: "info-tip up", "{KEEP_AWAKE_TIP}" }
+            if let Some((label, class, tip)) = awake {
+                span { class: "usage-awake {class} has-tip",
+                    "{label}"
+                    span { class: "info-tip up", "{tip}" }
                 }
             }
             button {
@@ -179,6 +182,26 @@ const KEEP_AWAKE_TIP: &str = if cfg!(target_os = "macos") {
 } else {
     "Lid close won't suspend while agents run on AC power"
 };
+
+/// The keep-awake chip's label, extra class and tooltip: shown while the block
+/// is held, or when it should be and isn't. An unsupported platform gets none —
+/// a permanent warning nobody can act on; Settings says so instead.
+fn awake_chip(status: &AwakeStatus) -> Option<(&'static str, &'static str, String)> {
+    match status {
+        AwakeStatus::Holding => Some(("Keeping awake", "", KEEP_AWAKE_TIP.to_string())),
+        AwakeStatus::Failed(err) => Some((
+            "Not keeping awake",
+            "failed",
+            format!(
+                "The computer may sleep while agents run. Usine keeps retrying. Last error: {err}"
+            ),
+        )),
+        AwakeStatus::Disabled
+        | AwakeStatus::Idle
+        | AwakeStatus::OnBattery
+        | AwakeStatus::Unsupported(_) => None,
+    }
+}
 
 /// A refresh click waiting for its `UsageUpdated`, identified so that neither a
 /// stale safety timer nor a snapshot from before the click can retire it.
@@ -471,6 +494,24 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000_000;
+
+    #[test]
+    fn the_awake_chip_shows_a_held_or_a_failed_block_only() {
+        let (label, class, _) = awake_chip(&AwakeStatus::Holding).unwrap();
+        assert_eq!((label, class), ("Keeping awake", ""));
+        let (label, class, tip) =
+            awake_chip(&AwakeStatus::Failed("polkit said no".into())).unwrap();
+        assert_eq!((label, class), ("Not keeping awake", "failed"));
+        assert!(tip.contains("polkit said no"), "{tip}");
+        for status in [
+            AwakeStatus::Disabled,
+            AwakeStatus::Idle,
+            AwakeStatus::OnBattery,
+            AwakeStatus::Unsupported("nope"),
+        ] {
+            assert_eq!(awake_chip(&status), None);
+        }
+    }
 
     #[test]
     fn an_empty_bar_reads_as_in_flight_until_a_refresh_lands() {
