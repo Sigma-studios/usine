@@ -131,7 +131,7 @@ fn index_request(
     );
 
     Response::builder()
-        .header("Content-Type", "text/html")
+        .header("Content-Type", "text/html; charset=utf-8")
         .header("Access-Control-Allow-Origin", "*")
         .body(index.into())
         .ok()

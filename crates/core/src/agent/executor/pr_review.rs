@@ -377,6 +377,7 @@ impl Executor {
     /// heal back to `ToReview` on a later scan. Any `AwaitingValidation` drafts
     /// are discarded with the status — the PR can no longer be affected.
     async fn retire_review_task(&self, task: &ReviewTask, merged: bool) -> Result<()> {
+        self.purge_queued(task.id);
         if let Some((_, control)) = lock(&self.review_runs).get(&task.id) {
             let _ = control.unbounded_send(RunControl::Cancel);
         }
@@ -519,6 +520,12 @@ impl Executor {
         admitted: Option<(Uuid, super::gate::SlotGuard)>,
         resume: Option<String>,
     ) -> Result<()> {
+        // The PR can merge or close between the caller marking the task running
+        // and this point (see `retire_review_task`). Launching anyway would
+        // rebuild the checkout and pay for an agent on a finished PR.
+        if !self.store.get_review_task(review_id)?.status.is_running() {
+            return Ok(());
+        }
         // The concurrency gate, before the (expensive) worktree prep: either
         // take a slot now or park in the queue — the task stays `Reviewing` and
         // the pump re-enters this function when a slot frees. The run id
@@ -577,8 +584,9 @@ impl Executor {
                 }
                 wt
             };
-            let task = self.store.get_review_task(review_id)?;
-            let project = self.store.get_project(task.project_id)?;
+            let Some((task, project)) = self.confirm_review_launch(review_id).await? else {
+                return Ok(());
+            };
             return self
                 .launch_review_fix(&task, &project, wt, &note, run_id, slot, resume)
                 .await;
@@ -592,10 +600,51 @@ impl Executor {
             .prepare_review_worktree(review_id, resume.is_none())
             .await?;
         self.record_reviewed_sha(review_id, &wt)?;
-        let task = self.store.get_review_task(review_id)?;
-        let project = self.store.get_project(task.project_id)?;
+        let Some((task, project)) = self.confirm_review_launch(review_id).await? else {
+            return Ok(());
+        };
         self.launch_review(&task, &project, wt, run_id, slot, resume)
             .await
+    }
+
+    /// The last look before an agent starts: preparing the checkout takes a
+    /// fetch, and the PR may have merged or closed meanwhile. `None` means the
+    /// run is no longer wanted — whatever retired the task did its teardown
+    /// before the checkout was (re)built, so it's reaped here instead.
+    async fn confirm_review_launch(
+        &self,
+        review_id: Uuid,
+    ) -> Result<Option<(ReviewTask, Project)>> {
+        let task = self.store.get_review_task(review_id)?;
+        let project = self.store.get_project(task.project_id)?;
+        if task.status.is_running() {
+            return Ok(Some((task, project)));
+        }
+        self.teardown_review_checkout(review_id, &task, &project)
+            .await;
+        let updated = self.store.mutate_review_task(review_id, |t| {
+            t.worktree_path = None;
+            t.updated_at = now_millis();
+            Ok(())
+        })?;
+        let _ = self
+            .evt_tx
+            .unbounded_send(ExecutorEvent::review_task_updated(updated));
+        Ok(None)
+    }
+
+    /// Cancel a run whose task was retired while its agent was starting: the
+    /// retirement looked for a run to cancel before this one was registered.
+    fn cancel_if_retired(&self, review_id: Uuid) {
+        let retired = self
+            .store
+            .get_review_task(review_id)
+            .is_ok_and(|t| !t.status.is_running());
+        if retired {
+            if let Some((_, control)) = lock(&self.review_runs).get(&review_id) {
+                let _ = control.unbounded_send(RunControl::Cancel);
+            }
+        }
     }
 
     /// Remember which PR commit this review run reads — the full sha of the
@@ -855,6 +904,7 @@ impl Executor {
         let interactive = provider.interactive();
         let handle = provider.start(cfg).await?;
         lock(&self.review_runs).insert(task.id, (run_id, handle.control));
+        self.cancel_if_retired(task.id);
         tokio::spawn(run_review_actor(
             task.id,
             run_id,
@@ -1231,6 +1281,7 @@ impl Executor {
         let interactive = provider.interactive();
         let handle = provider.start(cfg).await?;
         lock(&self.review_runs).insert(task.id, (run_id, handle.control));
+        self.cancel_if_retired(task.id);
         tokio::spawn(run_review_actor(
             task.id,
             run_id,
@@ -1300,13 +1351,19 @@ impl Executor {
         }
 
         let summary = crate::agent::commit::strip_commit_block(&result_text);
+        let mut parked = false;
         let updated = self.store.mutate_review_task(review_id, |t| {
             t.cost += crate::Cost::from_usd(cost);
-            t.status = ReviewStatus::FixReady {
-                comments: comments.clone(),
-                base_sha: base_sha.clone(),
-                summary: summary.trim().to_string(),
-            };
+            // Retired or discarded while the commit was being made: the task
+            // has settled, and there is no fix left to gate.
+            if matches!(t.status, ReviewStatus::Fixing { .. }) {
+                t.status = ReviewStatus::FixReady {
+                    comments: comments.clone(),
+                    base_sha: base_sha.clone(),
+                    summary: summary.trim().to_string(),
+                };
+                parked = true;
+            }
             t.updated_at = now_millis();
             Ok(())
         });
@@ -1323,6 +1380,9 @@ impl Executor {
                 );
                 return;
             }
+        }
+        if !parked {
+            return;
         }
         self.review_progress(
             review_id,

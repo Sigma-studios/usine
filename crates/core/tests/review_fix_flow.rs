@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::channel::mpsc::UnboundedReceiver;
+use futures::channel::{mpsc::UnboundedReceiver, oneshot};
 use futures::StreamExt;
 use usine_core::{
     spawn_executor, DraftComment, ExecutorCommand, ExecutorConfig, ExecutorEvent,
@@ -51,6 +51,9 @@ struct RecordingGit {
     log: Shared,
     head: Mutex<String>,
     push_fails: AtomicBool,
+    /// When set, `fetch_pr` signals the first half and waits on the second, so
+    /// a test can act while a checkout is being prepared.
+    fetch_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 #[async_trait]
@@ -95,6 +98,11 @@ impl GitOps for RecordingGit {
     }
     async fn fetch_pr(&self, r: &Path, n: u64, b: &str) -> Result<()> {
         self.log.lock().unwrap().fetches += 1;
+        let gate = self.fetch_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
         SimGit.fetch_pr(r, n, b).await
     }
     async fn reset_mixed(&self, d: &Path, g: &str) -> Result<()> {
@@ -276,6 +284,7 @@ fn harness(target: PrPushTarget) -> Harness {
         log: log.clone(),
         head: Mutex::new("basesha0".into()),
         push_fails: AtomicBool::new(false),
+        fetch_gate: Mutex::new(None),
     });
     let forge = Arc::new(RecordingForge {
         log: log.clone(),
@@ -615,6 +624,58 @@ async fn a_pr_merged_mid_fix_settles_as_reviewed() {
     );
     assert!(task.worktree_path.is_none());
     assert!(h.log.lock().unwrap().pushes.is_empty());
+}
+
+#[tokio::test]
+async fn a_pr_merged_while_its_checkout_is_prepared_launches_nothing() {
+    let mut h = harness(same_repo_target());
+    let (review_id, project_id) = wait_for(&mut h.rx, |e| match &e.kind {
+        ExecutorEventKind::ReviewTasksUpdated { tasks, .. } if !tasks.is_empty() => {
+            Some((tasks[0].id, tasks[0].project_id))
+        }
+        _ => None,
+    })
+    .await;
+    let (entered_tx, entered) = oneshot::channel();
+    let (release, release_rx) = oneshot::channel();
+    *h.git.fetch_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    h.handle.send(ExecutorCommand::StartReview {
+        review_id,
+        guidance: String::new(),
+    });
+    entered.await.unwrap();
+
+    // The PR merges mid-fetch: the task is retired before its checkout exists.
+    h.forge.merged.store(true, Ordering::SeqCst);
+    h.handle.send(ExecutorCommand::ScanReviews { project_id });
+    wait_status(&mut h.rx, review_id, |s| {
+        matches!(s, ReviewStatus::MergedWithoutReview { .. })
+    })
+    .await;
+    release.send(()).unwrap();
+
+    // The checkout still gets built, then reaped instead of handed to an agent.
+    let checkout = wait_for(&mut h.rx, |e| match &e.kind {
+        ExecutorEventKind::ReviewTaskUpdated(t) if t.id == review_id => t.worktree_path.clone(),
+        _ => None,
+    })
+    .await;
+    wait_for(&mut h.rx, |e| match &e.kind {
+        ExecutorEventKind::ReviewTaskUpdated(t)
+            if t.id == review_id && t.worktree_path.is_none() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(!checkout.exists(), "the checkout is reaped");
+    let task = h.store.get_review_task(review_id).unwrap();
+    assert!(matches!(
+        task.status,
+        ReviewStatus::MergedWithoutReview { merged: true }
+    ));
+    assert!(task.last_session.is_none(), "no agent was started");
 }
 
 #[tokio::test]

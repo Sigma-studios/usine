@@ -1029,6 +1029,19 @@ mod tests {
         assert!(!AUDIO_PLAYER.contains(r#"removeAttribute("src")"#));
     }
 
+    /// The scripts in the custom head are inlined in this page: without a
+    /// declared charset the webview decodes them as Windows-1252 ("Loadingâ€¦").
+    #[test]
+    fn the_page_declares_utf8_first() {
+        for index in [
+            include_str!("../../../../vendor/dioxus-desktop/src/assets/prod.index.html"),
+            include_str!("../../../../vendor/dioxus-desktop/src/assets/dev.index.html"),
+        ] {
+            let (_, head) = index.split_once("<head>").unwrap();
+            assert!(head.trim_start().starts_with(r#"<meta charset="utf-8">"#));
+        }
+    }
+
     #[test]
     fn audio_is_served_with_its_type() {
         let dir = tempfile::tempdir().unwrap();
