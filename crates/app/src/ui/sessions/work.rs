@@ -3,7 +3,8 @@
 //! that started it. A reply posted while the run goes on (a session agent
 //! answering while its background agents work) closes the block, and what
 //! follows opens a new one under that reply. Open while the agent works;
-//! once it is done it folds to a header and the agent's last interim remark.
+//! once it is done it folds to a header and the agent's last interim remark,
+//! unless an audio clip is playing in it.
 
 use std::path::{Path, PathBuf};
 
@@ -251,9 +252,23 @@ pub(super) fn WorkSection(
     }));
     let mut manual = use_signal(|| None::<bool>);
     let mut show_all = use_signal(|| false);
-    let open = manual().unwrap_or(live);
+    // The item an audio clip is playing in, if any.
+    let mut playing = use_signal(|| None::<usize>);
+    let mut was_live = use_hook(|| CopyValue::new(live));
+    let mut kept_open = use_hook(|| CopyValue::new(false));
 
     let work = work.read();
+    // Folding would cut a playing clip off, so a block whose run ends during
+    // one stays open, for good: folding once the clip ends or pauses would take
+    // its player away. A clip in the agent's reply leaves the block with that
+    // text, and plays on in the reply (`takeOver` in `audio_player.js`).
+    if *was_live.peek() != live {
+        was_live.set(live);
+        let playing = *playing.peek();
+        kept_open.set(!live && work.items.iter().any(|it| Some(it.idx) == playing));
+    }
+    let open = manual().unwrap_or(live || *kept_open.peek());
+
     // Following new lines is the conversation's job (`follow_js` in
     // `detail.rs`): it watches the turns' height, this block included.
     if is_trivial(&work.items) {
@@ -313,7 +328,21 @@ pub(super) fn WorkSection(
                     for item in work.items[hidden..].iter() {
                         match item.kind {
                             WorkKind::Text => rsx! {
-                                div { key: "{item.idx}", class: "work-text",
+                                div {
+                                    key: "{item.idx}",
+                                    class: "work-text",
+                                    onplay: {
+                                        let idx = item.idx;
+                                        move |_| playing.set(Some(idx))
+                                    },
+                                    onpause: {
+                                        let idx = item.idx;
+                                        move |_| {
+                                            if *playing.peek() == Some(idx) {
+                                                playing.set(None);
+                                            }
+                                        }
+                                    },
                                     ArtifactText { text: item.text.clone(), on_path: open_path.clone() }
                                 }
                             },

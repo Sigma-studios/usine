@@ -89,7 +89,8 @@ pub fn ShortcutHost() -> Element {
         //    same keystroke and take the panel with it. Any textarea (chat,
         //    PR body, answer box) is the same story: Escape there must not
         //    close the surface being typed into. This also covers the search
-        //    box, which owns its own Escape.
+        //    box, which owns its own Escape. A slider (the audio player's) is an
+        //    `<input>` too, but has no use for Escape.
         //  - an open dropdown list closes itself on Escape; the panel behind it
         //    must stay.
         // The card menu has no Escape of its own, so this handler closes it —
@@ -107,7 +108,7 @@ pub fn ShortcutHost() -> Element {
                     if (document.querySelector('.modal-overlay')) return;\
                     if (document.querySelector('.dd-list')) return;\
                     var a = document.activeElement;\
-                    if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA'\
+                    if (a && ((a.tagName === 'INPUT' && a.type !== 'range') || a.tagName === 'TEXTAREA'\
                               || a.isContentEditable)) return;\
                     dioxus.send('escape');\
                   };\

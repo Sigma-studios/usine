@@ -1,6 +1,7 @@
 //! Media embeds: agents write `![caption](target)` and the reader sees a small
-//! thumbnail (a button for audio); clicking it opens a lightbox (the same one
-//! attachment chips use).
+//! thumbnail; clicking it opens a lightbox (the same one attachment chips use).
+//! Audio gets a player in place instead ([`AUDIO_PLAYER`]), which loads nothing
+//! until Play is pressed.
 //!
 //! Local files reach the webview through the `usine-media://` protocol, which
 //! only serves paths this module registered while rendering — the page can't
@@ -363,6 +364,11 @@ pub const MEDIA_FALLBACK: &str = r##"<script>
 })();
 </script>"##;
 
+/// Defines `<usine-audio src>`, the inline audio player. Install it after
+/// [`MEDIA_FALLBACK`], whose `error` listener has to hear of a refused local
+/// file first.
+pub const AUDIO_PLAYER: &str = concat!("<script>\n", include_str!("audio_player.js"), "</script>");
+
 /// Largest file [`MEDIA_FALLBACK`] may load whole (it asks with `&whole`); the
 /// page holds all of it in memory. Its message for a 413 names the size.
 const WHOLE_CAP: u64 = 100 * 1024 * 1024;
@@ -527,7 +533,7 @@ fn close_media_preview() {
     *MEDIA_PREVIEW.write() = None;
 }
 
-/// The inline thumbnail for `![alt](target)`; for audio, a button.
+/// The inline thumbnail for `![alt](target)`; for audio, a player.
 #[component]
 pub(crate) fn MediaThumb(alt: String, target: String) -> Element {
     // The `src` that failed to load; compared rather than a bool so a changed
@@ -549,17 +555,23 @@ pub(crate) fn MediaThumb(alt: String, target: String) -> Element {
     let (Some(item), Some(src)) = (item, src) else {
         return missing();
     };
-    // No `<audio>` here: every live player holds an audio stream, and one that
-    // hangs takes the lightbox's down with it (see `dropSound`).
+    // Not a plain `<audio>`: every loaded one holds an audio stream, and one that
+    // hangs takes the lightbox's down with it (see `dropSound`). `usine-audio`
+    // creates its own on Play, and only one exists at a time.
     if item.is_audio() {
         let title = item.location();
         let label = item.title();
         return rsx! {
-            button {
-                class: "md-media-audio",
-                title: "{title}",
-                onclick: move |_| open_media_preview(item.clone()),
-                "♪ {label}"
+            span { class: "md-media-audio",
+                span { class: "md-media-audio-title", title: "{title}", "{label}" }
+                usine-audio { "src": "{src}" }
+                button {
+                    class: "md-media-audio-open",
+                    title: "Open player",
+                    aria_label: "Open player",
+                    onclick: move |_| open_media_preview(item.clone()),
+                    "⤢"
+                }
             }
         };
     }
@@ -939,6 +951,14 @@ mod tests {
         let url = media_url(path, 1);
         let name = url.rsplit('/').next().unwrap();
         name.split('?').next().unwrap().to_string()
+    }
+
+    #[test]
+    fn the_audio_player_is_one_script() {
+        assert!(AUDIO_PLAYER.contains(r#"customElements.define("usine-audio""#));
+        assert!(AUDIO_PLAYER.starts_with("<script>"));
+        assert!(AUDIO_PLAYER.ends_with("</script>"));
+        assert_eq!(AUDIO_PLAYER.matches("</script").count(), 1);
     }
 
     #[test]

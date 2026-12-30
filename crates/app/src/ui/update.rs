@@ -51,6 +51,8 @@ enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum UserHold {
     Dialog,
+    /// An audio clip playing in the page (see `audio_player.js`).
+    Audio,
     /// Typed, clicked or scrolled within [`INPUT_QUIET`].
     Input,
 }
@@ -72,6 +74,7 @@ fn label(phase: Phase, restart_on: bool, waiting: usize, hold: Option<UserHold>)
         Phase::Built if waiting == 0 => match hold {
             None | Some(UserHold::Input) => "Restarting when idle…".into(),
             Some(UserHold::Dialog) => "Restarting when idle · waiting on an open dialog".into(),
+            Some(UserHold::Audio) => "Restarting when idle · waiting on playing audio".into(),
         },
         Phase::Built => {
             let s = if waiting == 1 { "" } else { "s" };
@@ -291,8 +294,9 @@ pub fn UpdateControl() -> Element {
 
 /// What, if anything, the user has going that a restart would lose: an open
 /// dialog (the New card / New session forms and confirm notes keep their text
-/// in plain signals, outside the persisted draft store), or input too recent to
-/// call them done. Unknown (the eval failed) counts as busy.
+/// in plain signals, outside the persisted draft store), audio playing in the
+/// page (the lightbox's counts as a dialog), or input too recent to call them
+/// done. Unknown (the eval failed) counts as busy.
 async fn user_hold() -> Option<UserHold> {
     // Installs the input listener on first use (re-installed after a webview
     // reload); until then the clock starts at install, so INPUT_QUIET still
@@ -305,12 +309,18 @@ async fn user_hold() -> Option<UserHold> {
                 });\
               }\
               dioxus.send([!!document.querySelector('.modal-overlay'),\
+                           Array.from(document.querySelectorAll('usine-audio audio'))\
+                             .some(function (a) { return !a.paused; }),\
                            Date.now() - window.__usineLastInput]);";
-    let Ok((dialog, quiet_ms)) = dioxus::document::eval(js).recv::<(bool, f64)>().await else {
+    let Ok((dialog, audio, quiet_ms)) =
+        dioxus::document::eval(js).recv::<(bool, bool, f64)>().await
+    else {
         return Some(UserHold::Input);
     };
     if dialog {
         Some(UserHold::Dialog)
+    } else if audio {
+        Some(UserHold::Audio)
     } else if quiet_ms < INPUT_QUIET.as_millis() as f64 {
         Some(UserHold::Input)
     } else {
@@ -394,6 +404,10 @@ mod tests {
         assert_eq!(
             label(Phase::Built, true, 0, Some(UserHold::Dialog)),
             "Restarting when idle · waiting on an open dialog"
+        );
+        assert_eq!(
+            label(Phase::Built, true, 0, Some(UserHold::Audio)),
+            "Restarting when idle · waiting on playing audio"
         );
         assert_eq!(
             label(Phase::Built, true, 0, Some(UserHold::Input)),

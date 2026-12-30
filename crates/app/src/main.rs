@@ -119,11 +119,13 @@ fn main() {
         .with_asynchronous_custom_protocol(ui::media::SCHEME, ui::media::serve)
         // Remote media embeds go out without a Referer (`<video>` and `<audio>`
         // have no per-element `referrerpolicy`, so it has to be document-wide).
-        // The script makes local videos and audio play on Linux.
+        // The scripts make local videos and audio play on Linux, and define the
+        // inline audio player (in that order).
         .with_custom_head(format!(
-            "{}{}",
+            "{}{}{}",
             ui::media::REFERRER_META,
-            ui::media::MEDIA_FALLBACK
+            ui::media::MEDIA_FALLBACK,
+            ui::media::AUDIO_PLAYER
         ));
     // Dioxus builds a default "Window / Edit" menu bar for every platform. On
     // macOS that lives in the system menu bar and carries the standard
