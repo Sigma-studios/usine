@@ -5,6 +5,8 @@
 // page has one. On WebKitGTK every loaded `<audio>` keeps an audio stream, and
 // one that hangs blocks the others. `preload="none"` doesn't help: a refused
 // protocol fails at once, and MEDIA_FALLBACK would then fetch the whole file.
+// The exception is one let go while still opening: `usineReleaseMedia` (see
+// MEDIA_FALLBACK) keeps it, silent, until it can be torn down safely.
 //
 // It fires bubbling `play` and `pause` events of its own, which the app can
 // listen for on any element around it; those of an `<audio>` don't bubble.
@@ -25,6 +27,8 @@
   const players = new Set();
   // The player holding the page's one inline `<audio>`.
   let current = null;
+  // How long a local sound may take to open. Past that, the audio output is stuck.
+  const PATIENCE_MS = 8000;
   // By `src`, where a clip whose player left the page was: its next player
   // resumes there.
   const left = new Map();
@@ -57,7 +61,9 @@
     audio = null;
     // Whether it is playing, or will once loaded.
     wanted = false;
-    // The audio has its metadata, so it can be played, paused and sought.
+    // The audio has data, so its stream is open and it can be played, paused and
+    // sought. WebKitGTK can report the metadata before that, when any of these
+    // would block the page.
     loaded = false;
     // Kept here, not read from the audio, to outlive it.
     position = 0;
@@ -176,17 +182,12 @@
       this.error = null;
       this.wanted = true;
       if (!this.audio) this.load();
-      else {
-        this.audio.autoplay = true;
-        if (this.loaded) this.audio.play().catch(() => {});
-      }
+      else if (this.loaded) this.audio.play().catch(() => {});
       this.render();
     }
 
     pause() {
       this.wanted = false;
-      // While loading, only this: it is what starts playback.
-      this.audio.autoplay = false;
       if (this.loaded) this.audio.pause();
       this.render();
     }
@@ -194,7 +195,7 @@
     load() {
       current?.release();
       current = this;
-      const audio = (this.audio = make("audio", "", { hidden: true, autoplay: true }));
+      const audio = (this.audio = make("audio", "", { hidden: true, preload: "auto" }));
       audio.volume = sound.volume;
       audio.muted = sound.muted;
       // Its events go to the player holding it, which may not be this one by
@@ -209,10 +210,22 @@
       const setDuration = (player) => {
         if (audio.duration > 0) player.duration = audio.duration;
       };
-      on("loadedmetadata", (player) => {
+      on("loadeddata", (player) => {
         player.loaded = true;
         setDuration(player);
         if (player.position) audio.currentTime = player.position;
+        if (player.wanted) audio.play().catch(() => {});
+      });
+      // Local files only, once MEDIA_FALLBACK has swapped the source: a slow
+      // download looks just like a stuck output.
+      on("loadstart", () => {
+        if (!audio.src.startsWith("data:")) return;
+        setTimeout(() => {
+          const player = current;
+          if (player?.audio !== audio || player.loaded) return;
+          if (player.wanted) player.error = "The audio output isn't responding";
+          player.release();
+        }, PATIENCE_MS);
       });
       on("durationchange", setDuration);
       on("timeupdate", (player) => {
@@ -228,7 +241,6 @@
       on("waiting", () => {});
       on("ended", (player) => {
         player.wanted = false;
-        audio.autoplay = false;
         audio.pause();
         audio.currentTime = player.position = 0;
       });
@@ -239,8 +251,8 @@
         player.error = why ? `Can't play: ${why}` : "Can't play this audio";
         player.release();
       });
-      // Attached and with `autoplay`, so that it starts by itself once
-      // MEDIA_FALLBACK has swapped a local file's source.
+      // Attached, or MEDIA_FALLBACK wouldn't swap a local file's source. No
+      // `autoplay`: "loadeddata" starts it, so one let go before that stays silent.
       audio.dataset.src = this.getAttribute("src") || "";
       audio.src = audio.dataset.src;
       this.append(audio);
@@ -253,10 +265,7 @@
       this.audio = null;
       this.wanted = this.loaded = false;
       if (!audio) return;
-      audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
-      audio.remove();
+      window.usineReleaseMedia(audio);
       this.render();
     }
 
@@ -318,6 +327,8 @@
   // thumbnails load muted.
   const yieldTo = ({ target }) => {
     if (!current || !(target instanceof HTMLMediaElement) || target === current.audio) return;
+    // Let go while opening, so it won't play.
+    if ("parked" in target.dataset) return;
     if (target.muted || target.defaultMuted) return;
     current.release();
   };

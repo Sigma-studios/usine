@@ -268,6 +268,9 @@ pub const REFERRER_META: &str = r#"<meta name="referrer" content="no-referrer">"
 /// half the time). Capturing on the document runs before the element's own
 /// `onerror`, which only hears about it if this fails too. By then the reason is
 /// in `window.usineMediaErrors`, by `src` — see [`media_error`].
+///
+/// It also frees the players that leave the page. `window.usineReleaseMedia`
+/// does that without freezing the window on one whose audio stream is stuck.
 pub const MEDIA_FALLBACK: &str = r##"<script>
 (() => {
   const reasons = (window.usineMediaErrors = {});
@@ -308,6 +311,57 @@ pub const MEDIA_FALLBACK: &str = r##"<script>
     }
     return sound;
   };
+  // WebKit destroys a player on the main thread, which waits for an audio stream
+  // that is still opening. When the output fails to wake up that takes 30 s, with
+  // the window frozen. So a player let go while opening is parked: kept in the
+  // page, hidden, until it has loaded or failed. No timeout, as tearing it down
+  // early is the freeze.
+  const parked = (media) => media instanceof HTMLMediaElement && "parked" in media.dataset;
+  // No `pause()` first: on a video drawing a frame, it and the drawing thread can
+  // wait for each other. `load()` stops playback without that.
+  const tearDown = (media) => {
+    media.removeAttribute("src");
+    media.load();
+    media.remove();
+  };
+  // The app must not hear of a parked player: Dioxus may have given its id to
+  // another element, which would get the event.
+  const settle = (e) => {
+    if (!parked(e.target)) return;
+    e.stopImmediatePropagation();
+    tearDown(e.target);
+  };
+  // The players that have loaded, so whose stream is open. Not `networkState`:
+  // WebKitGTK can report it empty partway through opening.
+  const ready = new WeakSet();
+  document.addEventListener("loadstart", (e) => ready.delete(e.target), true);
+  document.addEventListener("loadeddata", (e) => {
+    ready.add(e.target);
+    settle(e);
+  }, true);
+  document.addEventListener("error", settle, true);
+  const opening = (media) => {
+    const src = media.getAttribute("src") || "";
+    return (
+      src !== "" &&
+      // Refused, so it has no stream yet; tearing it down drops the fetch below.
+      !src.startsWith("usine-media:") &&
+      !media.error &&
+      !ready.has(media) &&
+      // WebKit suspends a muted video that is out of sight, on the main thread
+      // too. So those aren't parked, and parked players aren't muted.
+      !(media instanceof HTMLVideoElement && media.muted)
+    );
+  };
+  window.usineReleaseMedia = (media) => {
+    if (!opening(media)) return tearDown(media);
+    if (parked(media)) return;
+    media.dataset.parked = "";
+    // Not `autoplay = false`, which waits for the stream as well.
+    media.volume = 0;
+    media.hidden = true;
+    document.body.append(media);
+  };
   document.addEventListener("error", async (e) => {
     const media = e.target;
     if (!(media instanceof HTMLMediaElement) || !e.isTrusted) return;
@@ -347,18 +401,22 @@ pub const MEDIA_FALLBACK: &str = r##"<script>
     }
   }, true);
   // WebKit keeps a removed player (about 60 MB for a video) until its source is
-  // taken away. Wait a moment first: a moved one is removed and put back.
+  // taken away. Wait a moment first: a moved one is removed and put back. Not for
+  // one still opening, though: WebKit pauses a removed player soon after, which
+  // would wait for its stream, unless it is back in the page by then.
+  const gone = (media) => !media.isConnected && media.hasAttribute("src");
   const release = (media) => {
-    if (media.isConnected || !media.hasAttribute("src")) return;
-    media.removeAttribute("src");
-    media.load();
+    if (gone(media)) window.usineReleaseMedia(media);
   };
   new MutationObserver((changes) => {
     for (const { removedNodes } of changes)
       for (const node of removedNodes) {
         if (!(node instanceof Element)) continue;
         const players = node.matches("video, audio") ? [node] : node.querySelectorAll("video, audio");
-        for (const media of players) setTimeout(release, 0, media);
+        for (const media of players) {
+          if (gone(media) && opening(media)) release(media);
+          else setTimeout(release, 0, media);
+        }
       }
   }).observe(document, { childList: true, subtree: true });
 })();
@@ -959,6 +1017,16 @@ mod tests {
         assert!(AUDIO_PLAYER.starts_with("<script>"));
         assert!(AUDIO_PLAYER.ends_with("</script>"));
         assert_eq!(AUDIO_PLAYER.matches("</script").count(), 1);
+    }
+
+    /// Tearing down an `<audio>` that is still opening can freeze the window, so
+    /// only the shared helper, which waits for it, may do that.
+    #[test]
+    fn the_audio_player_leaves_teardown_to_the_shared_helper() {
+        assert!(MEDIA_FALLBACK.contains("window.usineReleaseMedia = "));
+        assert!(AUDIO_PLAYER.contains("window.usineReleaseMedia(audio)"));
+        assert!(!AUDIO_PLAYER.contains("audio.load()"));
+        assert!(!AUDIO_PLAYER.contains(r#"removeAttribute("src")"#));
     }
 
     #[test]
